@@ -1,12 +1,8 @@
 import signal
 import sys
 from config import MAX_CYCLES
-from memory_manager import (
-    build_context, initialize_memory, write_scratch, clear_scratch,
-    append_crystallized, add_open_knots, load_open_knots
-)
-from divergent_generator import generate as dg_generate, get_last_divergence
-from convergent_critic import critique as cc_critique
+from memory_manager import build_context, initialize_memory, write_scratch
+from cycle import run_cycle, start_run
 from tension_controller import TensionController
 
 
@@ -39,6 +35,7 @@ class Orchestrator:
         """
         print(f"[ORCHESTRATOR] Starting oscillation (max {self.max_cycles} cycles)")
         initialize_memory()
+        start_run(self.seed_topic)
 
         while self.running and self.cycle < self.max_cycles:
             self.cycle += 1
@@ -65,106 +62,40 @@ class Orchestrator:
         return self._generate_summary()
 
     def _run_cycle(self) -> dict:
-        """Execute a single oscillation cycle."""
-        # Build context
-        context = build_context()
-        if self.cycle == 1 and self.seed_topic:
-            context["seed_topic"] = self.seed_topic
-        if self.probe_directions:
-            context["probe_directions"] = self.probe_directions
-        if self.seed_topic:
-            context["anchor_topic"] = self.seed_topic  # convergence stays tied to the question
-
-        # Get current adjustments
-        tc_state = self.tc.get_state()
-        temperature = tc_state["current_temperature"]
-
-        # Phase 1: Divergent Generation
+        """Execute a single oscillation cycle (shared logic in cycle.run_cycle)."""
+        temperature = self.tc.get_state()["current_temperature"]
         print(f"\n[DG] Generating artifacts (temp={temperature:.2f})...")
-        artifacts = dg_generate(context, temperature=temperature)
-        print(f"[DG] Generated {len(artifacts)} artifacts")
+        r = run_cycle(self.tc, self.history_texts,
+                      seed_topic=self.seed_topic if self.cycle == 1 else None,
+                      temperature=temperature)
 
-        for i, artifact in enumerate(artifacts):
-            print(f"  {i+1}. [{artifact.get('type', '?')}] {artifact.get('content', '')[:60]}...")
+        for i, artifact in enumerate(r["artifacts"]):
+            tags = ",".join(artifact.get("tags", []))
+            print(f"  {i+1}. [{artifact.get('type', '?')}{'|' + tags if tags else ''}] "
+                  f"{artifact.get('content', '')[:60]}...")
+        write_scratch({"cycle": r["cycle"], "artifacts": r["artifacts"], "temperature": temperature})
 
-        # Write to scratch
-        write_scratch({
-            "cycle": self.cycle,
-            "artifacts": artifacts,
-            "temperature": temperature
-        })
-
-        # Phase 2: Convergent Critique
-        print(f"\n[CC] Critiquing artifacts...")
-        critique_result = cc_critique(artifacts, context)
-
-        selected = critique_result.get("selected", [])
-        rejected = critique_result.get("rejected", [])
-        compressed = critique_result.get("compressed_models", [])
-        new_knots = critique_result.get("new_open_knots", [])
-        self.probe_directions = critique_result.get("next_probe_directions", [])
-        no_add = critique_result.get("no_add", False)
-
-        print(f"[CC] Selected: {len(selected)}, Rejected: {len(rejected)}")
-        acc = critique_result.get("accounting", {})
-        print(f"[CC] Artifacts in={acc.get('in')} translated={acc.get('translated')} "
-              f"knots={acc.get('knots')} dropped={acc.get('dropped')} "
+        acc = r["critic"]
+        print(f"\n[CC] Artifacts in={acc.get('in')} translated={acc.get('translated')} "
+              f"unmerged={acc.get('unmerged')} knots={acc.get('knots')} dropped={acc.get('dropped')} "
               f"unaccounted={acc.get('unaccounted')} drop_rate={acc.get('drop_rate')}")
-        print(f"[CC] Compressed models: {len(compressed)}")
-        print(f"[CC] New open knots: {len(new_knots)}")
+        for model in r["new_models"]:
+            print(f"  model: {model[:100]}")
+        for knot in r["new_knots"]:
+            print(f"  knot:  {knot[:100]}")
 
-        if compressed:
-            print("[CC] Models:")
-            for model in compressed:
-                print(f"  - {model[:80]}...")
-
-        if new_knots:
-            print("[CC] Knots:")
-            for knot in new_knots:
-                print(f"  - {knot[:80]}...")
-
-        # Phase 3: Update Memory
-        if not no_add:
-            if compressed:
-                append_crystallized(compressed)
-            if new_knots:
-                add_open_knots(new_knots)
-
-        # Phase 4: Compute Metrics & Adjustments
-        raw_text = " ".join(a.get("content", "") for a in artifacts)
-        self.history_texts.append(raw_text)
-
-        metrics = self.tc.compute_metrics({
-            "raw_artifacts": artifacts,
-            "compressed_models": compressed,
-            "history": self.history_texts,
-            "divergence": get_last_divergence(),
-        })
-
-        adjustments = self.tc.get_adjustments(metrics)
-
-        print(f"\n[TC] Metrics:")
-        print(f"  - Compression: {metrics['compression_delta']:.2f}")
-        print(f"  - Novelty: {metrics['novelty_score']:.2f}")
-        print(f"  - Knot count: {metrics['knot_count']}")
-        print(f"  - Divergence (intra / cross): {metrics['divergence_intra']} / {metrics['divergence_cross']}")
-
-        for rec in adjustments.get("recommendations", []):
+        m = r["metrics"]
+        print(f"\n[TC] Compression {m['compression_delta']:.2f} | novelty {m['novelty_score']:.2f} | "
+              f"knots {m['knot_count']} | divergence intra/cross {m['divergence_intra']} / {m['divergence_cross']}")
+        fates = r["ledger"]["fates"]
+        print("[LEDGER] " + ", ".join(f"{k}={v['count']}" for k, v in sorted(fates.items())))
+        for rec in r["adjustments"].get("recommendations", []):
             print(f"[TC] {rec}")
-
-        if adjustments.get("forced_divergence"):
+        if r["adjustments"].get("forced_divergence"):
             print("[TC] FORCED DIVERGENCE triggered for next cycle")
 
-        # Clear scratch for next cycle
-        clear_scratch()
-
-        return {
-            "artifacts": artifacts,
-            "critique": critique_result,
-            "metrics": metrics,
-            "adjustments": adjustments,
-            "no_add": no_add
-        }
+        return {"artifacts": r["artifacts"], "critique": r["critique"], "metrics": m,
+                "adjustments": r["adjustments"], "no_add": r["silence"]}
 
     def _generate_summary(self) -> dict:
         """Generate final summary of the run."""

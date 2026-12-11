@@ -11,15 +11,14 @@ Usage:
 Options:
     --seed TOPIC       Initial seed topic to explore
     --cycles N         Maximum number of cycles (default: 10)
-    --reset            Clear all memory before starting
+    --reset            Archive memory to archive/<timestamp>/ and start fresh
 """
 
 import argparse
 import os
 import sys
-import shutil
 
-from config import OPENAI_API_KEY, MEMORY_DIR, SCRATCH_DIR
+from config import OPENAI_API_KEY
 
 
 def check_environment():
@@ -31,11 +30,11 @@ def check_environment():
 
 
 def reset_memory():
-    """Clear all memory directories."""
-    for directory in [MEMORY_DIR, SCRATCH_DIR]:
-        if os.path.exists(directory):
-            shutil.rmtree(directory)
-            print(f"Cleared {directory}/")
+    """Start fresh; the old memory is archived, not deleted."""
+    from memory_manager import archive_memory
+    archived = archive_memory()
+    if archived:
+        print(f"Archived memory to {archived}/")
 
 
 def main():

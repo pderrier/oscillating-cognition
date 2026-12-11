@@ -2,100 +2,71 @@
 """
 Oscillating Cognition MCP Server
 
-Exposes the oscillating cognition system as tools for AI agents.
+Exposes the oscillating cognition system as tools for AI agents. Nothing generated is
+discarded: every item is recorded in the ledger with its fate (see ledger.py, get_ledger).
 """
 
 import json
 import asyncio
+import time
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 
+import ledger
+from config import VERSION
 from memory_manager import (
-    build_context, initialize_memory, load_crystallized, load_open_knots,
-    append_crystallized, add_open_knots, get_knot_count
+    initialize_memory, load_crystallized, load_open_knots, get_knot_count, rank_knots,
+    archive_memory,
 )
-from divergent_generator import generate as dg_generate, get_last_divergence
-from convergent_critic import critique as cc_critique
+from cycle import run_cycle as _run_cycle, start_run, current_seed as _stored_seed, pending_translations
 from tension_controller import TensionController
-from grounding import ground as do_ground, format_grounding_result
+from grounding import ground as do_ground
 
-# Global state
+# Process state (seed, cycle counter and probes persist in memory/state.json)
 tc = TensionController()
 history_texts = []
-probe_directions = []
-current_seed = None  # Store seed for grounding
-
-from config import VERSION
 
 app = Server("oscillating-cognition", version=VERSION)
 
 
 def run_cycle(seed_topic: str = None, temperature: float = None,
               level: str = None, overgenerate: bool = None) -> dict:
-    """Run a single oscillation cycle."""
-    global history_texts, probe_directions
-
-    context = build_context()
-    if seed_topic:
-        context["seed_topic"] = seed_topic
-    if current_seed:
-        context["anchor_topic"] = current_seed  # convergence stays tied to the question
-    if probe_directions:
-        context["probe_directions"] = probe_directions
-
-    if temperature is None:
-        temperature = tc.current_dg_temp
-
-    # Divergent Generation
-    artifacts = dg_generate(context, temperature=temperature, level=level, overgenerate=overgenerate)
-    divergence = get_last_divergence()
-
-    # Convergent Critique
-    critique_result = cc_critique(artifacts, context, level=level)
-
-    selected = critique_result.get("selected", [])
-    compressed = critique_result.get("compressed_models", [])
-    new_knots = critique_result.get("new_open_knots", [])
-    probe_directions = critique_result.get("next_probe_directions", [])
-    no_add = critique_result.get("no_add", False)
-
-    # Update memory
-    if not no_add:
-        if compressed:
-            append_crystallized(compressed)
-        if new_knots:
-            add_open_knots(new_knots)
-
-    # Update metrics
-    raw_text = " ".join(a.get("content", "") for a in artifacts)
-    history_texts.append(raw_text)
-
-    metrics = tc.compute_metrics({
-        "raw_artifacts": artifacts,
-        "compressed_models": compressed,
-        "history": history_texts,
-        "divergence": divergence,
-    })
-
-    tc.get_adjustments(metrics)
-
-    return {
-        "temperature": temperature,
-        "divergence": divergence,
-        "critic": critique_result.get("accounting", {}),
-        "artifacts_generated": len(artifacts),
-        "artifacts_selected": len(selected),
-        "new_models": compressed,
-        "new_knots": new_knots,
-        "silence": no_add,
-        "metrics": metrics
-    }
+    """Run a single oscillation cycle (see cycle.run_cycle)."""
+    r = _run_cycle(tc, history_texts, seed_topic=seed_topic, temperature=temperature,
+                   level=level, overgenerate=overgenerate)
+    return {k: r[k] for k in ("cycle", "temperature", "divergence", "critic", "artifacts_generated",
+                              "artifacts_selected", "new_models", "new_knots", "silence",
+                              "metrics", "ledger")}
 
 
 def _models(level: str = None) -> dict:
     from config import resolve_role
     return {role: resolve_role(role, level)[0] for role in ("dg", "cc", "grounding")}
+
+
+def _text(payload) -> list:
+    return [TextContent(type="text", text=json.dumps(payload, indent=2, ensure_ascii=False))]
+
+
+def _page(rows: list, arguments: dict) -> tuple[list, dict]:
+    offset = int(arguments.get("offset") or 0)
+    limit = arguments.get("limit")
+    page = rows[offset: offset + int(limit)] if limit else rows[offset:]
+    return page, {"total": len(rows), "offset": offset, "count": len(page)}
+
+
+def _ground(seed: str, level: str = None, include_unmerged: bool = True) -> dict:
+    unmerged = pending_translations(limit=None) if include_unmerged else None
+    return do_ground(seed, load_crystallized(), load_open_knots(), level=level, unmerged=unmerged)
+
+
+def _cycles_summary(results: list) -> dict:
+    return {
+        "divergence": [r["divergence"] for r in results],
+        "critic": [r["critic"] for r in results],
+        "ledger": [r["ledger"] for r in results],
+    }
 
 
 @app.list_tools()
@@ -144,6 +115,11 @@ async def list_tools():
                         "type": "string",
                         "description": "The seed topic to ground insights to (uses last oscillation seed if not provided)"
                     },
+                    "include_unmerged": {
+                        "type": "boolean",
+                        "description": "Also ground translations never folded into an insight (default true)",
+                        "default": True
+                    },
                     "level": {
                         "type": "string",
                         "enum": ["low", "medium", "high"],
@@ -160,21 +136,27 @@ async def list_tools():
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of insights to return (default: all)"
+                        "description": "Page size (default: all, most recent first). The total is always returned"
+                    },
+                    "offset": {"type": "integer", "description": "Page offset (default 0)"},
+                    "include_translations": {
+                        "type": "boolean",
+                        "description": "Also return translations not folded into an insight (default false)"
                     }
                 }
             }
         ),
         Tool(
             name="get_open_questions",
-            description="Retrieve open knots - unresolved tensions, paradoxes, and contradictions that were deliberately preserved. These reveal blind spots and unexplored angles.",
+            description="Retrieve open knots - unresolved tensions, sorted by stake for the question, then recurrence, then recency. Every knot is kept; limit/offset only page.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of questions to return (default: all)"
-                    }
+                        "description": "Page size (default: all). The total is always returned"
+                    },
+                    "offset": {"type": "integer", "description": "Page offset (default 0)"}
                 }
             }
         ),
@@ -203,10 +185,27 @@ async def list_tools():
         ),
         Tool(
             name="reset_cognition",
-            description="Clear all memory and start fresh. Use when switching to an unrelated topic.",
+            description="Start fresh. Memory, ledger included, is moved to archive/<timestamp>/ (purge=true deletes it instead). Use when switching to an unrelated topic.",
             inputSchema={
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "purge": {"type": "boolean", "description": "Delete instead of archiving (default false)", "default": False}
+                }
+            }
+        ),
+        Tool(
+            name="get_ledger",
+            description="Everything generated, with its fate: artifacts, translations, insights, knots, probes, grounding items, and raw replies that could not be parsed. Filter by kind/fate/cycle, sort, page.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["artifact", "translation", "model", "knot", "probe", "grounding_item", "raw_response"]},
+                    "fate": {"type": "string", "description": "e.g. crystallized, fed_model, translated_unmerged, knot, knot_variant, unaccounted, held_no_add, dropped, truncated, parse_failed, grounded, probe"},
+                    "cycle": {"type": "integer"},
+                    "sort": {"type": "string", "enum": ["recent", "oldest", "stake"], "default": "recent"},
+                    "limit": {"type": "integer", "description": "Page size (default 50)"},
+                    "offset": {"type": "integer", "description": "Page offset (default 0)"}
+                }
             }
         )
     ]
@@ -214,7 +213,7 @@ async def list_tools():
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict):
-    global history_texts, probe_directions, tc, current_seed
+    global history_texts, tc
 
     if name == "oscillate":
         seed = arguments.get("seed")
@@ -223,110 +222,69 @@ async def call_tool(name: str, arguments: dict):
         level = arguments.get("level")
         overgenerate = arguments.get("overgenerate")
 
-        # Store seed for potential grounding
-        current_seed = seed
-
         initialize_memory()
+        run = start_run(seed)
 
         results = []
         for i in range(cycles):
             cycle_seed = seed if i == 0 else None
-            result = run_cycle(seed_topic=cycle_seed, temperature=tc.current_dg_temp,
-                               level=level, overgenerate=overgenerate)
-            results.append(result)
-
-            # Check for diminishing returns
+            results.append(run_cycle(seed_topic=cycle_seed, temperature=tc.current_dg_temp,
+                                     level=level, overgenerate=overgenerate))
             if tc.detect_diminishing_returns():
                 break
 
-        # Summary
-        all_models = []
-        all_knots = []
-        for r in results:
-            all_models.extend(r.get("new_models", []))
-            all_knots.extend(r.get("new_knots", []))
-
         summary = {
             "cycles_completed": len(results),
-            "insights": all_models,
-            "open_questions": all_knots,
+            "insights": [m for r in results for m in r.get("new_models", [])],
+            "open_questions": [k for r in results for k in r.get("new_knots", [])],
             "final_knot_count": get_knot_count(),
             "models": _models(level),
-            "divergence": [r["divergence"] for r in results],
-            "critic": [r["critic"] for r in results],
+            "run": run,
+            **_cycles_summary(results),
+            "run_ledger": ledger.report(run=run),
         }
 
-        # Optional grounding phase
         if do_grounding:
-            import time
-            # Small delay to avoid API rate limits after rapid oscillation cycles
-            time.sleep(1)
-
-            crystallized = load_crystallized()
-            knots = load_open_knots()
+            time.sleep(1)  # avoid rate limits right after the cycles
             try:
-                grounding_result = do_ground(seed, crystallized, knots, level=level)
-                summary["grounding"] = grounding_result
+                summary["grounding"] = _ground(seed, level, arguments.get("include_unmerged", True))
             except Exception as e:
                 summary["grounding_error"] = str(e)
                 summary["grounding_hint"] = "Try calling 'ground' tool separately"
 
-        return [TextContent(
-            type="text",
-            text=json.dumps(summary, indent=2, ensure_ascii=False)
-        )]
+        return _text(summary)
 
     elif name == "ground":
-        seed = arguments.get("seed") or current_seed
+        seed = arguments.get("seed") or _stored_seed()
         if not seed:
-            return [TextContent(
-                type="text",
-                text=json.dumps({"error": "No seed topic provided and no previous oscillation seed found"})
-            )]
-
-        crystallized = load_crystallized()
-        knots = load_open_knots()
-
-        if not crystallized and not knots:
-            return [TextContent(
-                type="text",
-                text=json.dumps({"error": "No insights to ground. Run oscillate first."})
-            )]
-
-        grounding_result = do_ground(seed, crystallized, knots, level=arguments.get("level"))
-
-        return [TextContent(
-            type="text",
-            text=json.dumps(grounding_result, indent=2, ensure_ascii=False)
-        )]
+            return _text({"error": "No seed topic provided and no previous oscillation seed found"})
+        if not load_crystallized() and not load_open_knots():
+            return _text({"error": "No insights to ground. Run oscillate first."})
+        return _text(_ground(seed, arguments.get("level"), arguments.get("include_unmerged", True)))
 
     elif name == "get_insights":
-        limit = arguments.get("limit")
-        crystallized = load_crystallized()
-
-        if limit:
-            crystallized = crystallized[-limit:]
-
-        insights = [item.get("content", str(item)) for item in crystallized]
-
-        return [TextContent(
-            type="text",
-            text=json.dumps({"insights": insights}, indent=2, ensure_ascii=False)
-        )]
+        crystallized = list(reversed(load_crystallized()))
+        page, info = _page(crystallized, arguments)
+        payload = {"insights": [item.get("content", str(item)) for item in page], **info}
+        if arguments.get("include_translations"):
+            payload["translations_unmerged"] = [
+                r["content"] for r in ledger.query(kind="translation", fate="translated_unmerged")["items"]]
+        return _text(payload)
 
     elif name == "get_open_questions":
-        limit = arguments.get("limit")
-        knots = load_open_knots()
+        knots = rank_knots(load_open_knots())
+        page, info = _page(knots, arguments)
+        return _text({
+            "open_questions": [k.get("content", str(k)) for k in page],
+            "knots": [{key: k.get(key) for key in ("id", "content", "stake", "kind", "recurrence", "variants", "cycle_added", "cycle_last")} for k in page],
+            **info,
+        })
 
-        if limit:
-            knots = knots[-limit:]
-
-        questions = [item.get("content", str(item)) for item in knots]
-
-        return [TextContent(
-            type="text",
-            text=json.dumps({"open_questions": questions}, indent=2, ensure_ascii=False)
-        )]
+    elif name == "get_ledger":
+        res = ledger.query(kind=arguments.get("kind"), fate=arguments.get("fate"),
+                           cycle=arguments.get("cycle"), sort=arguments.get("sort", "recent"),
+                           limit=arguments.get("limit") or 50, offset=int(arguments.get("offset") or 0))
+        return _text(res)
 
     elif name == "continue_thinking":
         cycles = arguments.get("cycles", 2)
@@ -335,66 +293,39 @@ async def call_tool(name: str, arguments: dict):
 
         results = []
         for _ in range(cycles):
-            result = run_cycle(temperature=tc.current_dg_temp, level=level, overgenerate=overgenerate)
-            results.append(result)
-
+            results.append(run_cycle(temperature=tc.current_dg_temp, level=level, overgenerate=overgenerate))
             if tc.detect_diminishing_returns():
                 break
 
-        all_models = []
-        all_knots = []
-        for r in results:
-            all_models.extend(r.get("new_models", []))
-            all_knots.extend(r.get("new_knots", []))
-
-        summary = {
+        return _text({
             "cycles_completed": len(results),
-            "new_insights": all_models,
-            "new_questions": all_knots,
+            "new_insights": [m for r in results for m in r.get("new_models", [])],
+            "new_questions": [k for r in results for k in r.get("new_knots", [])],
             "total_insights": len(load_crystallized()),
             "total_knots": get_knot_count(),
             "models": _models(level),
-            "divergence": [r["divergence"] for r in results],
-            "critic": [r["critic"] for r in results],
-        }
-
-        return [TextContent(
-            type="text",
-            text=json.dumps(summary, indent=2, ensure_ascii=False)
-        )]
+            **_cycles_summary(results),
+        })
 
     elif name == "reset_cognition":
-        import shutil
-        import os
-        from config import MEMORY_DIR, SCRATCH_DIR
         from divergent_generator import reset_artifact_history
         from embeddings import get_cache
 
-        for directory in [MEMORY_DIR, SCRATCH_DIR]:
-            if os.path.exists(directory):
-                shutil.rmtree(directory)
+        purge = bool(arguments.get("purge", False))
+        get_cache().clear()
+        archived = archive_memory(purge=purge)
 
-        # Reset global state
         tc = TensionController()
         history_texts = []
-        probe_directions = []
-
-        # Reset embedding history
         reset_artifact_history()
-        get_cache().clear()
-
         initialize_memory()
 
-        return [TextContent(
-            type="text",
-            text=json.dumps({"status": "Memory cleared. Ready for new exploration."})
-        )]
+        where = "deleted" if purge else f"archived to {archived}"
+        return _text({"status": f"Memory cleared ({where}). Ready for new exploration.",
+                      "archived_to": archived or None})
 
     else:
-        return [TextContent(
-            type="text",
-            text=json.dumps({"error": f"Unknown tool: {name}"})
-        )]
+        return _text({"error": f"Unknown tool: {name}"})
 
 
 async def main():

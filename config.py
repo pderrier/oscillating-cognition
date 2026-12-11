@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Base directory (where this config file lives)
 BASE_DIR = Path(__file__).parent.resolve()
@@ -86,7 +86,7 @@ DG_MAX_TOKENS = 2000
 DG_ARTIFACT_COUNT = 5  # Number of artifacts per cycle
 
 CC_TEMPERATURE = 0.4  # Low for analytical critique
-CC_MAX_TOKENS = 1500
+CC_MAX_TOKENS = int(os.environ.get("CC_MAX_TOKENS", "3000"))  # translations + graded knots
 # Grounding translates every insight/knot before proposing: needs more room than the critic.
 GROUNDING_MAX_TOKENS = int(os.environ.get("GROUNDING_MAX_TOKENS", "3000"))
 CC_MAX_SELECTED = 3  # Maximum compressed models per cycle (every artifact is still translated or knotted)
@@ -114,5 +114,13 @@ PROMPTS_DIR = str(BASE_DIR / "prompts")
 CRYSTALLIZED_FILE = str(BASE_DIR / "memory" / "crystallized.json")
 OPEN_KNOTS_FILE = str(BASE_DIR / "memory" / "open_knots.json")
 SCRATCH_FILE = str(BASE_DIR / "scratch" / "last_cycle.json")
+LEDGER_FILE = str(BASE_DIR / "memory" / "ledger.jsonl")
+STATE_FILE = str(BASE_DIR / "memory" / "state.json")
+ARCHIVE_DIR = str(BASE_DIR / "archive")
+
+# Knots closer than this (cosine) merge into one knot that keeps every wording as a variant.
+KNOT_DEDUP_THRESHOLD = float(os.environ.get("KNOT_DEDUP_THRESHOLD", "0.9"))
+# Unmerged translations re-offered to the next critic call (most recent first; older stay in the ledger).
+PENDING_TRANSLATIONS_MAX = int(os.environ.get("PENDING_TRANSLATIONS_MAX", "10"))
 DG_PROMPT_FILE = str(BASE_DIR / "prompts" / "dg_prompt.txt")
 CC_PROMPT_FILE = str(BASE_DIR / "prompts" / "cc_prompt.txt")

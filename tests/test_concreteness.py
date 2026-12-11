@@ -29,8 +29,9 @@ def test_accounting_counts_every_artifact():
         {"id": "zz", "outcome": "model"},  # unknown id ignored
     ]}
     acc = convergent_critic.account(arts, result)
-    assert acc == {"in": 5, "translated": 2, "knots": 1, "dropped": 1, "unaccounted": 1,
-                   "drop_rate": 0.4, "drop_reasons": ["duplicate of a"]}
+    assert acc == {"in": 5, "translated": 2, "unmerged": 0, "knots": 1, "dropped": 1,
+                   "unaccounted": 1, "pending_merged": 0, "drop_rate": 0.4,
+                   "drop_reasons": ["duplicate of a"]}
 
 
 def test_accounting_without_translations_is_all_unaccounted():
