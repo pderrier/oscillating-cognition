@@ -19,7 +19,7 @@ Output a JSON object with these fields:
 
 Each action/experiment/question must have:
 - "description": what to do
-- "rationale": which insight(s) it builds on
+- "rationale": why it serves the seed topic, citing the insight(s) it builds on in the seed's terms (never justify by a metaphor alone)
 - "effort": "low", "medium", or "high"
 
 ## RULES

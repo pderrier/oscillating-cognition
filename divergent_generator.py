@@ -1,16 +1,24 @@
 import json
+import random
 import uuid
 import logging
+from typing import Optional
 from config import (
     DG_TEMPERATURE, DG_MAX_TOKENS, DG_ARTIFACT_COUNT,
-    DG_PROMPT_FILE, USE_EMBEDDINGS, NOVELTY_REJECTION_THRESHOLD
+    DG_PROMPT_FILE, USE_EMBEDDINGS, NOVELTY_REJECTION_THRESHOLD,
+    DG_PERTURB, DG_OVERGENERATE, DG_OVERGENERATE_FACTOR, TC_FORCED_DIVERGENCE_TEMP,
+    resolve_role,
 )
 from api_client import chat_completion, APIClientError
+from divergence import perturbation, farthest_subset, intra_distance, cross_novelty
 
 logger = logging.getLogger(__name__)
 
 # Module-level embedding history for artifact novelty
 _artifact_embeddings_history = []
+# Previous call's artifact embeddings and divergence metrics (Tension Controller logging)
+_previous_cycle_embeddings = None
+_last_divergence: dict = {}
 
 
 class GenerationError(Exception):
@@ -29,14 +37,28 @@ def load_prompt() -> str:
         raise GenerationError(f"Error reading DG prompt file: {e}")
 
 
-def generate(context: dict, temperature: float = None, artifact_count: int = None) -> list[dict]:
+def generate(
+    context: dict,
+    temperature: float = None,
+    artifact_count: int = None,
+    level: Optional[str] = None,
+    overgenerate: Optional[bool] = None,
+    perturb: Optional[bool] = None,
+    rng: Optional[random.Random] = None,
+) -> list[dict]:
     """
     Generate divergent artifacts from the given context.
 
     Args:
         context: Dict with 'crystallized' and 'open_knots' lists
-        temperature: Override default temperature (for forced divergence)
+        temperature: Divergence level. Sent as API temperature when the model accepts it,
+            and scales the prompt perturbation (forced divergence at TC_FORCED_DIVERGENCE_TEMP)
         artifact_count: Override default artifact count
+        level: Per-call level (low | medium | high) for model choice
+        overgenerate: Ask for DG_OVERGENERATE_FACTOR x artifacts and keep the most distant
+            (default: DG_OVERGENERATE, "forced" = only on forced divergence)
+        perturb: Add the random prompt perturbation (default: DG_PERTURB)
+        rng: Random source (tests, reproducible evals)
 
     Returns:
         List of artifact dicts with id, type, content, novelty_estimate
@@ -44,12 +66,25 @@ def generate(context: dict, temperature: float = None, artifact_count: int = Non
     Raises:
         GenerationError: If generation fails after retries
     """
+    global _previous_cycle_embeddings, _last_divergence
+
     if temperature is None:
         temperature = DG_TEMPERATURE
     if artifact_count is None:
         artifact_count = DG_ARTIFACT_COUNT
+    if perturb is None:
+        perturb = DG_PERTURB
+    forced = temperature >= TC_FORCED_DIVERGENCE_TEMP
+    if overgenerate is None:
+        overgenerate = DG_OVERGENERATE == "always" or (DG_OVERGENERATE == "forced" and forced)
+    rng = rng or random.Random()
 
-    system_prompt = load_prompt().format(artifact_count=artifact_count)
+    requested = artifact_count * max(1, DG_OVERGENERATE_FACTOR) if overgenerate else artifact_count
+    model, effort = resolve_role("dg", level)
+
+    system_prompt = load_prompt().format(artifact_count=requested)
+    if perturb:
+        system_prompt += perturbation(temperature, rng)
     user_prompt = build_user_prompt(context)
 
     try:
@@ -59,14 +94,16 @@ def generate(context: dict, temperature: float = None, artifact_count: int = Non
                 {"role": "user", "content": user_prompt}
             ],
             temperature=temperature,
-            max_tokens=DG_MAX_TOKENS,
-            json_response=True
+            max_tokens=DG_MAX_TOKENS * (requested // artifact_count if artifact_count else 1),
+            json_response=True,
+            model=model,
+            reasoning_effort=effort,
         )
     except APIClientError as e:
         logger.error(f"Divergent generation failed: {e}")
         raise GenerationError(f"API call failed: {e}") from e
 
-    artifacts = parse_artifacts(content)
+    artifacts = [a for a in parse_artifacts(content) if isinstance(a, dict)]
 
     if not artifacts:
         logger.warning("No artifacts parsed from response, returning empty list")
@@ -76,11 +113,55 @@ def generate(context: dict, temperature: float = None, artifact_count: int = Non
         if "id" not in artifact or not artifact["id"]:
             artifact["id"] = f"dg_{uuid.uuid4().hex[:8]}"
 
-    # Compute novelty scores and filter if embeddings enabled
+    embeddings = _embed(artifacts) if USE_EMBEDDINGS else None
+
+    if overgenerate and len(artifacts) > artifact_count:
+        keep = farthest_subset(list(range(len(artifacts))), artifact_count, embeddings, rng)
+        artifacts = [artifacts[i] for i in keep]
+        if embeddings is not None:
+            embeddings = [embeddings[i] for i in keep]
+
+    _last_divergence = {
+        "model": model,
+        "requested": requested,
+        "kept": len(artifacts),
+        "overgenerated": overgenerate,
+        "perturbed": bool(perturb and temperature >= 0.8),
+        "intra_distance": _round(intra_distance(embeddings)),
+        "cross_novelty": _round(cross_novelty(embeddings, _previous_cycle_embeddings)),
+    }
+    if embeddings is not None:
+        _previous_cycle_embeddings = embeddings
+
+    # Compute novelty scores and filter if embeddings enabled (embeddings are cached)
     if USE_EMBEDDINGS:
         artifacts = score_and_filter_artifacts(artifacts)
 
     return artifacts
+
+
+def _round(x):
+    return None if x is None else round(x, 3)
+
+
+def _embed(artifacts: list[dict]):
+    """Embeddings of artifact contents, or None if unavailable."""
+    if not artifacts:
+        return None
+    try:
+        from embeddings import get_embeddings_batch
+        vectors = get_embeddings_batch([a.get("content", "") for a in artifacts])
+    except Exception as e:
+        logger.warning(f"Embeddings unavailable for divergence selection: {e}")
+        return None
+    if any(all(v == 0.0 for v in vec[:10]) for vec in vectors):
+        return None
+    return vectors
+
+
+def get_last_divergence() -> dict:
+    """Divergence metrics of the last generate() call."""
+    return dict(_last_divergence)
 
 
 def score_and_filter_artifacts(
@@ -149,8 +230,10 @@ def score_and_filter_artifacts(
 
 def reset_artifact_history():
     """Reset the artifact embedding history (for new sessions)."""
-    global _artifact_embeddings_history
+    global _artifact_embeddings_history, _previous_cycle_embeddings, _last_divergence
     _artifact_embeddings_history = []
+    _previous_cycle_embeddings = None
+    _last_divergence = {}
     logger.debug("Artifact embedding history reset")
 
 

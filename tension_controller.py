@@ -127,10 +127,12 @@ class TensionController:
         Compute all tension metrics for the current cycle.
 
         Args:
-            cycle_data: Dict with 'raw_artifacts', 'compressed_models', 'history'
+            cycle_data: Dict with 'raw_artifacts', 'compressed_models', 'history',
+                optional 'divergence' (divergent_generator.get_last_divergence())
 
         Returns:
-            Dict with compression_delta, novelty_score, knot_count
+            Dict with compression_delta, novelty_score, knot_count,
+            divergence_intra, divergence_cross
         """
         raw_text = " ".join(
             a.get("content", "") for a in cycle_data.get("raw_artifacts", [])
@@ -147,11 +149,20 @@ class TensionController:
 
         knot_count = self.get_knot_preservation_score()
 
-        return {
+        divergence = cycle_data.get("divergence") or {}
+        metrics = {
             "compression_delta": compression_delta,
             "novelty_score": novelty,
-            "knot_count": knot_count
+            "knot_count": knot_count,
+            "divergence_intra": divergence.get("intra_distance"),
+            "divergence_cross": divergence.get("cross_novelty"),
         }
+        logger.info(
+            f"TC metrics: compression={compression_delta:.2f} novelty={novelty:.2f} "
+            f"knots={knot_count} divergence_intra={metrics['divergence_intra']} "
+            f"divergence_cross={metrics['divergence_cross']}"
+        )
+        return metrics
 
     def get_adjustments(self, metrics: dict) -> dict:
         """

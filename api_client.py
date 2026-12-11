@@ -5,11 +5,15 @@ Supports two backends:
   1. OpenAI SDK (when OPENAI_API_KEY is set)
   2. Codex app-server (when no API key — uses OAuth session)
 """
+import fnmatch
 import time
 import logging
 from typing import Optional
 
-from config import OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL
+from config import (
+    OPENAI_BASE_URL, OPENAI_API_KEY,
+    OPENAI_TOKEN_PARAM, OPENAI_REASONING_MODELS, OPENAI_REASONING_HEADROOM,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +24,9 @@ DEFAULT_RETRY_DELAY = 2  # seconds (will be multiplied exponentially)
 
 # Always import OpenAI types — needed for test patching and the OpenAI code path.
 # The openai package is a required dependency regardless of backend.
-from openai import OpenAI, APIError, APIConnectionError, RateLimitError, APITimeoutError
+from openai import (
+    OpenAI, APIError, APIConnectionError, RateLimitError, APITimeoutError, BadRequestError,
+)
 
 if not OPENAI_API_KEY:
     logger.info("No OPENAI_API_KEY — will route through Codex app-server")
@@ -32,6 +38,122 @@ class APIClientError(Exception):
     def __init__(self, message: str, original_error: Optional[Exception] = None):
         super().__init__(message)
         self.original_error = original_error
+
+
+# Per-model request shape, seeded from config and corrected by the API's own 400s.
+_capabilities: dict[str, dict] = {}
+_MAX_ADAPTATIONS = 2  # token parameter, then temperature
+
+
+def reset_capabilities():
+    """Forget learned per-model request shapes."""
+    _capabilities.clear()
+
+
+def is_reasoning_model(model: str) -> bool:
+    """True if the model matches an OPENAI_REASONING_MODELS pattern."""
+    name = (model or "").lower()
+    return any(fnmatch.fnmatch(name, p) for p in OPENAI_REASONING_MODELS)
+
+
+def _caps(model: str) -> dict:
+    caps = _capabilities.get(model)
+    if caps is None:
+        if OPENAI_TOKEN_PARAM in ("max_tokens", "max_completion_tokens"):
+            token_param = OPENAI_TOKEN_PARAM
+        else:
+            token_param = "max_completion_tokens" if is_reasoning_model(model) else "max_tokens"
+        caps = {"token_param": token_param, "temperature": True}
+        _capabilities[model] = caps
+    return caps
+
+
+def divergence_hint(temperature: float) -> Optional[str]:
+    """Prompt-level stand-in for temperature on models that refuse it."""
+    if temperature >= 1.1:
+        return ("Sampling note: maximal divergence. Favour strange, low-probability and mutually "
+                "incompatible ideas over safe ones; do not repeat earlier framings.")
+    if temperature >= 0.8:
+        return ("Sampling note: high divergence. Prefer surprising, non-obvious ideas; "
+                "discard the first idea that comes to mind.")
+    if temperature <= 0.5:
+        return "Sampling note: low divergence. Be precise, conservative and analytical."
+    return None
+
+
+def _with_hint(messages: list[dict], hint: Optional[str]) -> list[dict]:
+    if not hint:
+        return messages
+    if any(m.get("role") == "system" for m in messages):
+        return [
+            {**m, "content": m["content"] + "\n\n" + hint} if m.get("role") == "system" else m
+            for m in messages
+        ]
+    return [{"role": "system", "content": hint}] + messages
+
+
+def build_request(
+    model: str,
+    messages: list[dict],
+    temperature: float,
+    max_tokens: int,
+    json_response: bool = True,
+    reasoning_effort: Optional[str] = None,
+) -> dict:
+    """Chat completion kwargs for this model's known capabilities.
+
+    Classic models get temperature + max_tokens unchanged. Reasoning models get
+    max_completion_tokens, reasoning_effort if given, and temperature only while they
+    accept it (effort none/unset and no earlier refusal); otherwise a prompt-level hint.
+    """
+    caps = _caps(model)
+    reasoning = caps["token_param"] == "max_completion_tokens"
+    effort = reasoning_effort if reasoning else None
+    send_temperature = caps["temperature"] and effort in (None, "none")
+
+    kwargs = {"model": model}
+    if send_temperature:
+        kwargs["messages"] = messages
+        kwargs["temperature"] = temperature
+    else:
+        kwargs["messages"] = _with_hint(messages, divergence_hint(temperature))
+
+    budget = max_tokens
+    if reasoning and effort not in (None, "none"):
+        budget += OPENAI_REASONING_HEADROOM
+    kwargs[caps["token_param"]] = budget
+
+    if effort:
+        kwargs["reasoning_effort"] = effort
+    if json_response:
+        kwargs["response_format"] = {"type": "json_object"}
+    return kwargs
+
+
+def _learn_from_error(model: str, error: Exception) -> bool:
+    """Adjust the model's request shape from a 400; True if a retry is worthwhile."""
+    msg = str(error).lower()
+    caps = _caps(model)
+    if "max_tokens" in msg and "max_completion_tokens" in msg and caps["token_param"] != "max_completion_tokens":
+        caps["token_param"] = "max_completion_tokens"
+        logger.info(f"{model}: switching to max_completion_tokens")
+        return True
+    if "temperature" in msg and ("unsupported" in msg or "not support" in msg) and caps["temperature"]:
+        caps["temperature"] = False
+        logger.info(f"{model}: temperature refused, using prompt-level divergence")
+        return True
+    return False
+
+
+def _create_adaptive(client, model, messages, temperature, max_tokens, json_response, reasoning_effort):
+    args = (model, messages, temperature, max_tokens, json_response, reasoning_effort)
+    for _ in range(_MAX_ADAPTATIONS):
+        try:
+            return client.chat.completions.create(**build_request(*args))
+        except BadRequestError as e:
+            if not _learn_from_error(model, e):
+                raise
+    return client.chat.completions.create(**build_request(*args))
 
 
 def get_client(timeout: int = DEFAULT_TIMEOUT) -> "OpenAI":
@@ -55,6 +177,7 @@ def chat_completion(
     max_tokens: int,
     model: str = None,
     json_response: bool = True,
+    reasoning_effort: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT,
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_delay: float = DEFAULT_RETRY_DELAY
@@ -66,8 +189,9 @@ def chat_completion(
         messages: List of message dicts (role, content)
         temperature: Sampling temperature
         max_tokens: Maximum response tokens
-        model: Model to use (default from config)
+        model: Model to use (default: config.resolve_role("cc"))
         json_response: Request JSON response format
+        reasoning_effort: Sent to reasoning models only
         timeout: Request timeout in seconds
         max_retries: Maximum retry attempts
         retry_delay: Base delay between retries (exponential backoff)
@@ -86,25 +210,18 @@ def chat_completion(
         )
 
     if model is None:
-        model = OPENAI_MODEL
+        from config import resolve_role
+        model = resolve_role("cc")[0]
 
     client = get_client(timeout)
-
-    kwargs = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-
-    if json_response:
-        kwargs["response_format"] = {"type": "json_object"}
 
     last_error = None
 
     for attempt in range(max_retries):
         try:
-            response = client.chat.completions.create(**kwargs)
+            response = _create_adaptive(
+                client, model, messages, temperature, max_tokens, json_response, reasoning_effort
+            )
             content = response.choices[0].message.content
 
             # Validate response is not None/empty - these are retryable

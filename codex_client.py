@@ -18,6 +18,8 @@ import subprocess
 import threading
 from typing import Optional
 
+from config import VERSION
+
 logger = logging.getLogger(__name__)
 
 _CODEX_PATHS = [
@@ -108,7 +110,7 @@ class CodexAppServer:
 
         # Initialize handshake
         resp = self._request("initialize", {
-            "clientInfo": {"name": "oscillating-cognition", "version": "1.0.0"}
+            "clientInfo": {"name": "oscillating-cognition", "version": VERSION}
         })
         logger.info(f"[CODEX] Initialized: {resp.get('result', {}).get('userAgent', '?')}")
 

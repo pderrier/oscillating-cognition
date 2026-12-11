@@ -210,7 +210,7 @@ def _run_oscillation_sync(seed: str, cycles: int, do_grounding: bool) -> dict:
     global oscillation_state
 
     # Import here to avoid circular imports
-    from divergent_generator import generate as dg_generate
+    from divergent_generator import generate as dg_generate, get_last_divergence
     from convergent_critic import critique as cc_critique
     from tension_controller import TensionController
     from grounding import ground as do_ground
@@ -234,6 +234,8 @@ def _run_oscillation_sync(seed: str, cycles: int, do_grounding: bool) -> dict:
             context["seed_topic"] = seed
         if probe_directions:
             context["probe_directions"] = probe_directions
+        if seed:
+            context["anchor_topic"] = seed  # convergence stays tied to the question
 
         temperature = tc.current_dg_temp
 
@@ -265,7 +267,8 @@ def _run_oscillation_sync(seed: str, cycles: int, do_grounding: bool) -> dict:
         metrics = tc.compute_metrics({
             "raw_artifacts": artifacts,
             "compressed_models": compressed,
-            "history": history_texts
+            "history": history_texts,
+            "divergence": get_last_divergence(),
         })
         tc.get_adjustments(metrics)
 
