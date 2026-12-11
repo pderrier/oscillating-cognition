@@ -16,6 +16,10 @@ Metrics per run (mean over seeds):
   (accounting when the critic reports it, else 1 - selected / generated)
 - anchor_lexical: share of insights + knots that mention a key term of the seed
 - anchor_judge: share an LLM judge rates as concrete/actionable in the seed's domain (0/1)
+- loss_tokens / unreachable_rate: tokens of generated items (artifacts, translations, models,
+  knots, probes, grounding items, parsed from every raw LLM reply) that no stored record holds
+  afterwards (crystallized, open knots and their variants, ledger when present)
+- llm_in / llm_out tokens and cost (with --prices model=in,out per 1M tokens)
 Raw outputs go to --out (JSON). Never prints credentials.
 """
 import argparse
@@ -43,6 +47,93 @@ def mentions(text, terms):
     return bool(words & terms)
 
 
+def _norm(text):
+    return " ".join(str(text).lower().split())
+
+
+def _loads(content):
+    try:
+        return json.loads(content)
+    except Exception:
+        m = re.search(r"\{.*\}", content or "", re.DOTALL)
+        try:
+            return json.loads(m.group()) if m else None
+        except Exception:
+            return None
+
+
+def generated_items(role, content):
+    """(kind, text) pairs a raw reply contains, whatever the version that produced it."""
+    data = _loads(content)
+    if data is None:
+        return [("unparsed", content or "")]
+    out = []
+    txt = lambda x: x if isinstance(x, str) else (x.get("text") or x.get("content") or "") if isinstance(x, dict) else ""
+    if role == "dg":
+        arts = data if isinstance(data, list) else data.get("artifacts", [data] if "content" in data else [])
+        out += [("artifact", a.get("content", "")) for a in arts if isinstance(a, dict)]
+    elif role == "cc" and isinstance(data, dict):
+        for t in data.get("translations") or []:
+            if isinstance(t, dict) and (t.get("translation") or t.get("source")):
+                out.append(("translation", t.get("translation") or t.get("source")))
+        out += [("model", txt(m)) for m in data.get("compressed_models") or []]
+        out += [("knot", txt(k)) for k in data.get("new_open_knots") or []]
+        out += [("probe", p) for p in data.get("next_probe_directions") or [] if isinstance(p, str)]
+    elif role == "grounding" and isinstance(data, dict):
+        for section in ("actions", "experiments", "questions"):
+            for item in data.get(section) or []:
+                if isinstance(item, dict):
+                    out.append(("grounding_item", item.get("description", "")))
+        if data.get("synthesis"):
+            out.append(("grounding_item", data["synthesis"]))
+    return [(k, t) for k, t in out if t and str(t).strip()]
+
+
+def reachable_texts(config):
+    """Everything a read tool can still return after the run."""
+    texts = []
+    for path in (config.CRYSTALLIZED_FILE, config.OPEN_KNOTS_FILE):
+        if os.path.exists(path):
+            for item in json.load(open(path)):
+                texts.append(item.get("content", ""))
+                texts += item.get("variants", []) or []
+    ledger_file = getattr(config, "LEDGER_FILE", None)
+    if ledger_file and os.path.exists(ledger_file):
+        for line in open(ledger_file, encoding="utf-8"):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("type") == "item":
+                texts.append(r.get("content", ""))
+    return [_norm(t) for t in texts if t]
+
+
+def _tokens(text):
+    try:
+        import tiktoken
+        return len(tiktoken.get_encoding("cl100k_base").encode(text))
+    except Exception:
+        return max(1, len(text) // 4)
+
+
+def loss_report(replies, config):
+    reach = reachable_texts(config)
+    generated = lost = 0
+    by_kind = {}
+    for role, content in replies:
+        for kind, text in generated_items(role, content):
+            n = _tokens(str(text))
+            generated += n
+            t = _norm(text)
+            if not any(t == r or t in r for r in reach):
+                lost += n
+                by_kind[kind] = by_kind.get(kind, 0) + n
+    return {"generated_tokens": generated, "loss_tokens": lost,
+            "unreachable_rate": round(lost / generated, 3) if generated else None,
+            "by_kind": by_kind}
+
+
 def load_env_file(path):
     for line in open(path):
         line = line.strip()
@@ -62,6 +153,8 @@ def main():
     ap.add_argument("--cycles", type=int, default=2)
     ap.add_argument("--judge-model", default="gpt-5.4-mini")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--prices", default=None,
+                    help="JSON file {model: [usd_per_1M_in, usd_per_1M_out]} for the cost column")
     args = ap.parse_args()
 
     if args.env_file:
@@ -81,8 +174,46 @@ def main():
     from grounding import ground
     from tension_controller import TensionController
     from embeddings import get_embeddings_batch
+    import api_client
+    import divergent_generator
+    import convergent_critic
+    import grounding as grounding_mod
 
     client = OpenAI(base_url=config.OPENAI_BASE_URL, api_key=config.OPENAI_API_KEY, timeout=180)
+    prices = json.load(open(args.prices)) if args.prices else {}
+
+    # Capture every raw reply (implementation-independent loss metric) and token usage.
+    raw_replies, usage = [], []
+
+    def capture(role, fn):
+        def wrapped(*a, **k):
+            res = fn(*a, **k)
+            raw_replies.append((role, res[0] if isinstance(res, tuple) else res))
+            return res
+        return wrapped
+
+    divergent_generator.chat_completion = capture("dg", divergent_generator.chat_completion)
+    convergent_critic.chat_completion = capture("cc", convergent_critic.chat_completion)
+    grounding_mod.chat_completion = capture("grounding", grounding_mod.chat_completion)
+    _get_client = api_client.get_client
+
+    def counting_client(*a, **k):
+        c = _get_client(*a, **k)
+        create = c.chat.completions.create
+
+        def counted(*ca, **ck):
+            r = create(*ca, **ck)
+            u = getattr(r, "usage", None)
+            usage.append((ck.get("model"), getattr(u, "prompt_tokens", 0) or 0,
+                          getattr(u, "completion_tokens", 0) or 0))
+            return r
+        c.chat.completions.create = counted
+        return c
+    api_client.get_client = counting_client
+    try:
+        import cycle as cycle_mod  # 1.2.0+: shared cycle with ledger
+    except ImportError:
+        cycle_mod = None
 
     def kw(fn):
         return {"level": args.level} if args.level and "level" in inspect.signature(fn).parameters else {}
@@ -113,36 +244,54 @@ def main():
         reset_artifact_history()
         tc = TensionController()
         history, probes, cycles, t0 = [], [], [], time.time()
+        raw_start, usage_start = len(raw_replies), len(usage)
+        if cycle_mod:
+            cycle_mod.start_run(seed)
         for i in range(args.cycles):
-            ctx = build_context()
-            if i == 0:
-                ctx["seed_topic"] = seed
-            ctx["anchor_topic"] = seed
-            if probes:
-                ctx["probe_directions"] = probes
             temp = tc.current_dg_temp
-            arts = generate(ctx, temperature=temp, **kw(generate))
-            crit = critique(arts, ctx, **kw(critique))
-            models, knots = crit.get("compressed_models", []), crit.get("new_open_knots", [])
-            probes = crit.get("next_probe_directions", [])
-            if not crit.get("no_add"):
-                if models:
-                    append_crystallized(models)
-                if knots:
-                    add_open_knots(knots)
-            text = " ".join(a.get("content", "") for a in arts)
-            history.append(text)
-            tc.get_adjustments(tc.compute_metrics({"raw_artifacts": arts, "compressed_models": models,
-                                                   "history": history}))
+            if cycle_mod:
+                r = cycle_mod.run_cycle(tc, history, seed_topic=seed if i == 0 else None,
+                                        temperature=temp, **({"level": args.level} if args.level else {}))
+                arts, crit = r["artifacts"], r["critique"]
+                models, knots = r["new_models"], r["new_knots"]
+            else:
+                ctx = build_context()
+                if i == 0:
+                    ctx["seed_topic"] = seed
+                ctx["anchor_topic"] = seed
+                if probes:
+                    ctx["probe_directions"] = probes
+                arts = generate(ctx, temperature=temp, **kw(generate))
+                crit = critique(arts, ctx, **kw(critique))
+                models, knots = crit.get("compressed_models", []), crit.get("new_open_knots", [])
+                probes = crit.get("next_probe_directions", [])
+                if not crit.get("no_add"):
+                    if models:
+                        append_crystallized(models)
+                    if knots:
+                        add_open_knots(knots)
+                text = " ".join(a.get("content", "") for a in arts)
+                history.append(text)
+                tc.get_adjustments(tc.compute_metrics({"raw_artifacts": arts, "compressed_models": models,
+                                                       "history": history}))
             acc = crit.get("accounting")
             if acc is None:  # checkouts without critic accounting
                 n = len(arts)
                 acc = {"in": n, "drop_rate": round(1 - min(len(crit.get("selected", [])), n) / n, 3) if n else 0.0}
             cycles.append({"temperature": temp, "artifacts": [a.get("content", "") for a in arts],
-                           "models": models, "knots": knots, "accounting": acc,
-                           "translations": crit.get("translations")})
-        g = ground(seed, load_crystallized(), load_open_knots(), **kw(ground))
+                           "models": [m if isinstance(m, str) else m.get("text", "") for m in models],
+                           "knots": [k if isinstance(k, str) else k.get("text", k.get("content", "")) for k in knots],
+                           "accounting": acc, "translations": crit.get("translations")})
+        gkw = kw(ground)
+        if cycle_mod:
+            gkw["unmerged"] = cycle_mod.pending_translations(limit=None)
+        g = ground(seed, load_crystallized(), load_open_knots(), **gkw)
         elapsed = time.time() - t0
+        loss = loss_report(raw_replies[raw_start:], config)
+        used = usage[usage_start:]
+        llm_in, llm_out = sum(u[1] for u in used), sum(u[2] for u in used)
+        cost = sum(u[1] * prices.get(u[0], [0, 0])[0] / 1e6 + u[2] * prices.get(u[0], [0, 0])[1] / 1e6
+                   for u in used) if prices else None
 
         intra, cross, prev = [], [], None
         for c in cycles:
@@ -163,6 +312,9 @@ def main():
             "drop_rate": round(float(np.mean([c["accounting"]["drop_rate"] for c in cycles])), 3),
             "anchor_lexical": round(sum(mentions(i, terms) for i in items) / len(items), 3) if items else None,
             "anchor_judge": round(sum(jscores) / len(jscores), 3) if jscores else None,
+            "loss_tokens": loss["loss_tokens"], "generated_tokens": loss["generated_tokens"],
+            "unreachable_rate": loss["unreachable_rate"], "loss_by_kind": loss["by_kind"],
+            "llm_in": llm_in, "llm_out": llm_out, "cost_usd": round(cost, 4) if cost is not None else None,
         })
 
     def mean(key):
@@ -171,13 +323,17 @@ def main():
 
     summary = {"label": args.label, "level": args.level, "model_env": config.OPENAI_MODEL,
                **{k: mean(k) for k in ("div_intra", "div_cross", "drop_rate", "anchor_lexical",
-                                       "anchor_judge", "seconds")}}
+                                       "anchor_judge", "seconds", "loss_tokens",
+                                       "generated_tokens", "unreachable_rate", "llm_in", "llm_out",
+                                       "cost_usd")}}
     print(json.dumps(summary))
     for r in runs:
         first = next((m for c in r["cycles"] for m in c["models"]), None)
         print(f"  [{args.label}] {r['seed'][:50]!r}: {r['seconds']}s intra={r['div_intra']} "
               f"cross={r['div_cross']} drop={r['drop_rate']} lex={r['anchor_lexical']} "
-              f"judge={r['anchor_judge']}\n     first insight: {first}")
+              f"judge={r['anchor_judge']} loss={r['loss_tokens']}/{r['generated_tokens']} "
+              f"({r['unreachable_rate']}) by_kind={r['loss_by_kind']} cost={r['cost_usd']}\n"
+              f"     first insight: {first}")
     if args.out:
         json.dump({"summary": summary, "runs": runs}, open(args.out, "w"), ensure_ascii=False, indent=1)
 

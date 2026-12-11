@@ -17,7 +17,9 @@ Five core components:
 1. **Memory Fabric** - Three layers:
    - `scratch/` - Volatile, cleared each cycle (raw fragments, discarded ideas)
    - `crystallized.json` - Persistent compressed structures (models, constraints, principles)
-   - `open_knots.json` - Persistent unresolved tensions (paradoxes, contradictions, ambiguous concepts)
+   - `open_knots.json` - Persistent unresolved tensions (paradoxes, contradictions, ambiguous concepts), deduplicated with `variants`/`recurrence`
+   - `ledger.jsonl` - Append-only record of every generated item and its fate (`ledger.py`)
+   - `state.json` - Run id, seed, cycle counter, pending probes
 
 2. **Divergent Generator (DG)** - Produces low-density cognitive artifacts (metaphors, hypotheses, inversions, images, frames). Must avoid conclusions, summaries, and optimization language.
 
@@ -25,7 +27,7 @@ Five core components:
 
 4. **Tension Controller (TC)** - Monitors compression delta, novelty proxy, and knot preservation score to maintain chaos-structure balance.
 
-5. **Orchestrator Loop** - Main execution loop cycling through DG → CC → memory update → TC adjustment.
+5. **Cycle** (`cycle.py`) - DG → CC → memory update → ledger fates → TC adjustment; shared by the CLI orchestrator, MCP server and web UI.
 
 ## Build & Run
 
@@ -51,7 +53,10 @@ memory_manager.py          # Memory layer operations
 divergent_generator.py     # DG module (high-temp artifact generation)
 convergent_critic.py       # CC module (compression and critique)
 tension_controller.py      # TC metrics and adaptive adjustments
-orchestrator.py            # Main loop
+orchestrator.py            # CLI loop
+cycle.py                   # One cycle (shared)
+ledger.py                  # Ledger of generated items and fates
+salvage.py                 # Truncated-JSON salvage
 run.py                     # CLI entry point
 prompts/
     dg_prompt.txt          # DG system prompt
@@ -59,6 +64,8 @@ prompts/
 memory/
     crystallized.json      # Persistent compressed structures
     open_knots.json        # Persistent unresolved tensions
+    ledger.jsonl           # Every generated item and its fate
+    state.json             # Run, seed, cycle, probes
 scratch/
     last_cycle.json        # Volatile per-cycle data
 ```
@@ -70,6 +77,8 @@ scratch/
 - Divergence stays wild in the DG; concreteness is enforced only at convergence (CC, grounding)
 - Silence (`NO_ADD`) is a valid intentional output when adding content would reduce tension quality
 - If all knots are resolved, the system has "collapsed into dense mode" - trigger forced divergence
+
+- Lose nothing: every generated item lands in the ledger with a fate. Grades, novelty and over-generation only order content, never filter it. A truncated or unparseable reply is salvaged and its raw text kept, never replaced by an empty result.
 
 ## Anti-Patterns to Avoid
 

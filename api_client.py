@@ -156,6 +156,35 @@ def _create_adaptive(client, model, messages, temperature, max_tokens, json_resp
     return client.chat.completions.create(**build_request(*args))
 
 
+def split_meta(result) -> tuple:
+    """(content, meta) from chat_completion(..., return_meta=True), tolerant of plain strings."""
+    if isinstance(result, tuple) and len(result) == 2:
+        return result
+    return result, {}
+
+
+def _finish_reason(response) -> Optional[str]:
+    try:
+        fr = response.choices[0].finish_reason
+        return fr if isinstance(fr, str) else None
+    except Exception:
+        return None
+
+
+def _usage(response) -> dict:
+    u = getattr(response, "usage", None)
+    out = {}
+    for k in ("prompt_tokens", "completion_tokens"):
+        v = getattr(u, k, None)
+        if isinstance(v, int):
+            out[k] = v
+    details = getattr(u, "completion_tokens_details", None)
+    rt = getattr(details, "reasoning_tokens", None)
+    if isinstance(rt, int):
+        out["reasoning_tokens"] = rt
+    return out
+
+
 def get_client(timeout: int = DEFAULT_TIMEOUT) -> "OpenAI":
     """Create OpenAI client with configured settings."""
     if not OPENAI_API_KEY:
@@ -180,10 +209,15 @@ def chat_completion(
     reasoning_effort: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT,
     max_retries: int = DEFAULT_MAX_RETRIES,
-    retry_delay: float = DEFAULT_RETRY_DELAY
-) -> str:
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    return_meta: bool = False,
+):
     """
     Make a chat completion request with retry logic.
+
+    A reply cut off at the token limit (finish_reason "length") is requested once more with
+    twice the budget; if it is still cut off it is returned as is and flagged truncated, so the
+    caller can salvage its complete items instead of losing the whole reply.
 
     Args:
         messages: List of message dicts (role, content)
@@ -195,19 +229,22 @@ def chat_completion(
         timeout: Request timeout in seconds
         max_retries: Maximum retry attempts
         retry_delay: Base delay between retries (exponential backoff)
+        return_meta: Return (content, meta) with finish_reason, truncated, max_tokens, usage
 
     Returns:
-        Response content string
+        Response content string, or (content, meta) with return_meta
 
     Raises:
         APIClientError: If all retries fail
     """
     # Route through Codex app-server when no API key
     if not OPENAI_API_KEY:
-        return _codex_chat_completion(
+        content = _codex_chat_completion(
             messages, temperature, max_tokens, model,
             json_response, max_retries, retry_delay
         )
+        meta = {"finish_reason": None, "truncated": False, "max_tokens": max_tokens, "usage": {}}
+        return (content, meta) if return_meta else content
 
     if model is None:
         from config import resolve_role
@@ -222,7 +259,17 @@ def chat_completion(
             response = _create_adaptive(
                 client, model, messages, temperature, max_tokens, json_response, reasoning_effort
             )
+            budget = max_tokens
+            if _finish_reason(response) == "length":
+                budget = max_tokens * 2
+                logger.warning(f"{model}: reply cut at {max_tokens} tokens, retrying with {budget}")
+                response = _create_adaptive(
+                    client, model, messages, temperature, budget, json_response, reasoning_effort
+                )
             content = response.choices[0].message.content
+            truncated = _finish_reason(response) == "length"
+            if truncated:
+                logger.warning(f"{model}: reply still cut at {budget} tokens; caller salvages it")
 
             # Validate response is not None/empty - these are retryable
             if content is None:
@@ -243,6 +290,9 @@ def chat_completion(
                     time.sleep(sleep_time)
                 continue
 
+            if return_meta:
+                return content, {"finish_reason": _finish_reason(response), "truncated": truncated,
+                                 "max_tokens": budget, "usage": _usage(response)}
             return content
 
         except APITimeoutError as e:

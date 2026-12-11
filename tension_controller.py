@@ -210,6 +210,17 @@ class TensionController:
 
         return adjustments
 
+    def probe_directions(self, critic_probes: list, ranked_knots: list, top: int = 3) -> list:
+        """Next probes for the generator: the critic's suggestions, then the top-ranked open
+        knots (ranking already puts untranslated metaphors first under forced divergence).
+        Ordering only; every knot still reaches the generator through its context."""
+        probes = [p for p in critic_probes if isinstance(p, str)]
+        for k in ranked_knots[:top]:
+            text = k.get("content") if isinstance(k, dict) else str(k)
+            if text and text not in probes:
+                probes.append(text)
+        return probes
+
     def detect_diminishing_returns(self, window: int = None) -> bool:
         """
         Check if recent cycles show diminishing returns.

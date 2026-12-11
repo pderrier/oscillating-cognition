@@ -16,6 +16,7 @@ dist/
 # Runtime data (user-specific)
 memory/
 scratch/
+archive/
 
 # IDE
 .idea/

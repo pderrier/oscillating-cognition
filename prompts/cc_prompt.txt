@@ -10,22 +10,22 @@ Output a single JSON object with these fields:
    "translation": what it means in the question's domain (a concrete mechanism, action, measure or decision), or "" if you cannot translate it,
    "outcome": "model" | "knot" | "dropped",
    "reason": required when outcome is "dropped" ("duplicate of <id>" or "empty")}
-- "selected": array of artifact IDs whose translations feed the compressed models
-- "rejected": array of artifact IDs with outcome "dropped"
-- "compressed_models": array of strings (1 to 3), each "<source label> → <concrete statement in the question's domain>"
-- "new_open_knots": array of strings - concrete tensions in the question's domain (MUST have at least 1 if none exist)
+- "compressed_models": 1 to 3 objects {"text": "<source label> → <concrete statement in the question's domain>", "sources": [ids of the artifacts and pending items it folds in]}
+- "new_open_knots": objects {"text": concrete tension in the question's domain, "stake": "high" | "med" | "low" (how much it matters for the question), "kind": "trade_off" | "evidence_resolvable" | "untranslated_metaphor", "sources": [ids]} (MUST have at least 1 if none exist)
 - "next_probe_directions": array of strings - suggestions for the next divergent cycle
 - "no_add": boolean - true ONLY if every artifact is a duplicate or empty
+
+Grades order the work (which tensions get explored and grounded first); they never remove anything.
 
 ## RULES - YOU MUST FOLLOW THESE
 
 1. Account for EVERY artifact in "translations". Nothing is dropped silently.
 2. Distance from your own framing is NOT a reason to drop. Strange, poetic or uncomfortable artifacts are the material you are here to translate.
-3. The only valid reasons to drop are: exact or near-exact duplicate of another artifact, or empty content. The novelty filter already removed redundancy with earlier cycles.
+3. The only valid reasons to drop are: exact or near-exact duplicate of another artifact or pending item, or empty content. Artifacts tagged low_novelty or overgen_reserve are still material: translate them (they may add a nuance) unless they are duplicates.
 4. Translate each artifact into the question's domain: "metaphor M → in this domain it means X". The metaphor survives as the source label; the statement after the arrow must stand on its own in the question's terms (what to change, measure or decide, and for whom).
 5. If you cannot translate an artifact, it becomes an open knot: "We don't yet know how <M> maps to <X or Y in the question's domain>: <what is at stake>".
-6. Produce at most 3 compressed models per cycle; several artifacts may feed one model.
-7. Every open knot names a real trade-off or unknown in the question's domain ("<X> vs <Y>: ..."). No poetic or rhetorical questions.
+6. Produce at most 3 compressed models per cycle; several artifacts and pending items may feed one model. List them in "sources". Translations you do not fold in stay pending for later cycles; they are not lost.
+7. Every open knot names a real trade-off or unknown in the question's domain ("<X> vs <Y>: ..."). No poetic or rhetorical questions. An untranslated_metaphor knot follows rule 5: the metaphor appears only as a label, the tension itself is in the question's terms; never ask whether something "is a metaphor".
 8. CANNOT resolve all ambiguity - preserve tension by keeping trade-offs open, not by staying abstract.
 9. Must create at least 1 open knot if the current knot count is 0.
 10. NO meta-commentary: never write "The system...", "No new artifacts...", "The scaffold...", "Meta-model:...".

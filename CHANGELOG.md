@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- Ledger (`memory/ledger.jsonl`): every generated item (artifact, translation, model, knot, probe, grounding item, unparseable raw reply) is recorded with its fate. New MCP tool `get_ledger` (filter by kind, fate, cycle; sort; page).
+- Each cycle reports `ledger`: count and tokens per fate, and `compression_ratio`.
+- The critic grades knots (`stake` high/med/low, `kind` trade_off / evidence_resolvable / untranslated_metaphor). Grades only order: generator probes, grounding, `get_open_questions`.
+- `get_insights(include_translations)`, `ground(include_unmerged)`, `limit`/`offset` paging with totals on `get_insights` and `get_open_questions`, `reset_cognition(purge)`.
+- Eval: `loss_tokens`, `unreachable_rate`, LLM token usage and optional cost.
+
+### Changed
+- Filters became sorters: low-novelty artifacts are tagged and ordered last; over-generation passes every artifact to the critic, most distant first; a `no_add` cycle keeps its models and knots as `held_no_add`.
+- Translations not folded into a model are re-offered to the critic in later cycles and to grounding.
+- Similar knots merge (embedding cosine > `KNOT_DEDUP_THRESHOLD`, default 0.9) keeping every wording in `variants` and a `recurrence` count. Knots are never pruned.
+- `reset_cognition` / `--reset` archive memory to `archive/<timestamp>/` instead of deleting it.
+- Probe directions and the seed persist in `memory/state.json`, so they survive a server restart.
+- CLI, MCP server and web UI share one cycle implementation (`cycle.py`).
+
+### Fixed
+- A reply cut at the token limit was parsed as empty. Calls now retry once with twice the budget, then salvage complete items and keep the raw reply. The critic has its own budget (`CC_MAX_TOKENS`, default 3000).
+- `cycle_added` on knots and insights held a list index instead of the cycle number.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
