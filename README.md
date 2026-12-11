@@ -90,9 +90,31 @@ cat memory/crystallized.json | jq '.[].content'
 
 # Unresolved tensions
 cat memory/open_knots.json | jq '.[].content'
+
+# Everything generated, with its fate
+jq -c 'select(.type=="item") | {kind, fate, content}' memory/ledger.jsonl
 ```
 
-Memory persists across runs. Use `--reset` to start fresh.
+Memory persists across runs. Use `--reset` to start fresh (the old memory is archived, see below).
+
+## Nothing generated is lost
+
+Every generated item is recorded in `memory/ledger.jsonl` (append-only) with its fate:
+
+| Kind | Fates |
+|------|-------|
+| `artifact` | `translated`, `knot`, `dropped:<reason>` (duplicate/empty only), `unaccounted` (critic skipped it) |
+| `translation` | `fed_model:<id>`, `translated_unmerged` (re-offered to the critic next cycle), `knot`, `dropped:<reason>` |
+| `model` | `crystallized`, `held_no_add` (critic chose silence: kept, not crystallized) |
+| `knot` | `knot`, `knot_variant:<id>` (merged into a similar knot, wording kept), `held_no_add` |
+| `probe`, `grounding_item` | `probe`, `grounded` |
+| `raw_response` | `truncated`, `parse_failed`: the raw reply, kept when it could not be fully parsed |
+
+Filters became sorters: low-novelty artifacts are tagged `low_novelty` and shown last; over-generation passes every artifact to the critic, the most distant first (the rest tagged `overgen_reserve`). Similar knots (cosine > `KNOT_DEDUP_THRESHOLD`) merge, keeping every wording in `variants` and counting `recurrence`. The critic grades knots by `stake` (high/med/low) and `kind` (`trade_off`, `evidence_resolvable`, `untranslated_metaphor`); grades only order probes, grounding and `get_open_questions`.
+
+A reply cut at the token limit is retried once with twice the budget, then the complete items are salvaged and the raw reply is kept. Each cycle reports `ledger`: count and tokens per fate, and `compression_ratio` (crystallized tokens / generated tokens), reported separately from loss.
+
+`reset_cognition` (and `--reset`) moves `memory/` and `scratch/` to `archive/<timestamp>/`; `purge=true` deletes instead.
 
 ## Example Session
 
@@ -136,6 +158,7 @@ Environment variables (or `.env`):
 | `DG_OVERGENERATE` | `forced` | `forced` / `always` / `never`: generate 2x and keep the most distant |
 | `DG_OVERGENERATE_FACTOR` | `2` | Over-generation factor |
 | `GROUNDING_MAX_TOKENS` | `3000` | Grounding output budget |
+| `CC_MAX_TOKENS` | `3000` | Critic output budget (doubled once on truncation, like every call) |
 | `USE_EMBEDDINGS` | `true` | Semantic novelty, farthest-point selection and divergence metrics |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 
@@ -152,13 +175,13 @@ The system uses **embedding-based novelty scoring** to detect semantic repetitio
 
 1. Each generated artifact is converted to a vector embedding
 2. Cosine similarity is computed against all previous artifacts
-3. Artifacts too similar to existing content are filtered out
-4. This prevents the system from "spinning its wheels" on the same ideas
+3. Artifacts too similar to existing content are tagged `low_novelty` and ordered last (never removed)
+4. This keeps the critic's attention on new ideas without losing the repeats
 
 ```
-Artifact: "Recursion might be conscious"     → novelty: 0.92 ✓ kept
-Artifact: "Consciousness could be recursive" → novelty: 0.11 ✗ rejected (too similar)
-Artifact: "Time is a construct of memory"    → novelty: 0.87 ✓ kept
+Artifact: "Recursion might be conscious"     → novelty: 0.92
+Artifact: "Time is a construct of memory"    → novelty: 0.87
+Artifact: "Consciousness could be recursive" → novelty: 0.11 (low_novelty, shown last)
 ```
 
 Disable with `USE_EMBEDDINGS=false` to use lexical diversity fallback.
@@ -172,7 +195,10 @@ orchestrator.py            # Main loop
 divergent_generator.py     # Chaos module
 convergent_critic.py       # Structure module
 tension_controller.py      # Balance metrics
-memory_manager.py          # Persistence layer
+cycle.py                   # One cycle, shared by CLI, MCP server and web UI
+ledger.py                  # Append-only record of every generated item and its fate
+salvage.py                 # Complete items from truncated JSON replies
+memory_manager.py          # Persistence layer (knot dedup, ranking, archive)
 config.py                  # Settings
 prompts/
   dg_prompt.txt            # Divergent system prompt
@@ -219,11 +245,12 @@ Add to `~/.claude/claude_desktop_config.json`:
 | Tool | Description |
 |------|-------------|
 | `oscillate` | Run N cycles on a seed topic. Returns insights, open questions, models used, per-cycle divergence and critic accounting. Optional `level`, `overgenerate`, `ground`. |
-| `get_insights` | Retrieve crystallized models from memory. |
-| `get_open_questions` | Retrieve unresolved tensions and paradoxes. |
+| `get_insights` | Crystallized models, most recent first. `limit`/`offset` page (total always returned); `include_translations` adds translations not yet folded into a model. |
+| `get_open_questions` | All knots sorted by stake, recurrence, recency, with `stake`, `kind`, `recurrence`, `variants`. `limit`/`offset` page, never hide. |
+| `get_ledger` | Every generated item with its fate. Filters `kind`, `fate` (prefix), `cycle`; `sort` recent/oldest/stake; `limit`/`offset`. |
 | `continue_thinking` | Add more cycles without a new seed. Optional `level`, `overgenerate`. |
-| `ground` | Turn insights and knots into actions, experiments and questions for the seed. Optional `level`. |
-| `reset_cognition` | Clear memory and start fresh. |
+| `ground` | Turn insights and knots into actions, experiments and questions for the seed. Optional `level`, `include_unmerged` (default true). |
+| `reset_cognition` | Archive memory to `archive/<timestamp>/` and start fresh; `purge=true` deletes. |
 
 ### Agent Usage Example
 
@@ -280,7 +307,8 @@ Model choice, most specific first: per-call `level` > `OSC_<ROLE>_MODEL` > `OPEN
 Each cycle reports:
 - `divergence_intra`: mean pairwise cosine distance of the cycle's artifacts (spread)
 - `divergence_cross`: novelty of the cycle's artifacts against the previous cycle
-- critic `accounting`: artifacts in, translated, turned into knots, dropped (with reasons), unaccounted, `drop_rate`
+- critic `accounting`: artifacts in, translated, unmerged, turned into knots, dropped (with reasons), unaccounted, `drop_rate`
+- `ledger`: count and tokens per fate, `compression_ratio`
 
 Compare settings or checkouts on the same seeds:
 
@@ -292,11 +320,11 @@ Compare settings or checkouts on the same seeds:
     --seed "your question" --seed-id remote-work --cycles 2
 ```
 
-It reports divergence, drop rate, `anchor_lexical` (share of insights and knots naming a key term of the seed) and `anchor_judge` (share an LLM judge, `--judge-model`, rates as concrete in the seed's domain).
+It reports `loss_tokens` / `unreachable_rate` (tokens of items parsed from every raw LLM reply that no stored record holds afterwards, measured the same way on any version), `llm_in` / `llm_out` tokens (cost with `--prices prices.json`, `{model: [usd_per_1M_in, usd_per_1M_out]}`), divergence, drop rate, `anchor_lexical` (share of insights and knots naming a key term of the seed) and `anchor_judge` (share an LLM judge, `--judge-model`, rates as concrete in the seed's domain).
 
 ## Known limits
 
-- **One global memory per install.** Every client of the same checkout shares `memory/`; `reset_cognition` wipes it without confirmation.
+- **One global memory per install.** Every client of the same checkout shares `memory/`; `reset_cognition` archives it (no confirmation). The ledger grows without bound; archive or purge it with `reset_cognition`.
 - **Latency.** Tool calls block until done: about 15-35 s per cycle depending on models and level, plus grounding. Raise your client's MCP tool timeout for many cycles.
 - **Data leaves to your provider.** Seeds, artifacts and memory are sent to `OPENAI_BASE_URL`, and artifact texts to the embedding model.
 - **Codex fallback** (no `OPENAI_API_KEY`) needs a Codex CLI with the `app-server` command.
@@ -331,6 +359,7 @@ Design philosophy: Don't over-signal closure. Keep tensions visible.
 - [x] Grounding phase (transform insights into actions)
 - [x] Test suite
 - [x] Reasoning-model support, levels, temperature-free divergence, metaphor translation (1.1.0)
+- [x] Ledger of every generated item, graded knots, truncation salvage, archive on reset (1.2.0)
 
 ### Future Ideas
 - [ ] Session export (markdown/JSON)
