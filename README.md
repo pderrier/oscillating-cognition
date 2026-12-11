@@ -39,10 +39,12 @@ export OPENAI_API_KEY='your-key'
 ./oscillate --reset --seed "new topic"
 ```
 
-Override the API endpoint if needed:
+Override the API endpoint if needed (any OpenAI-compatible endpoint or gateway):
 ```bash
 export OPENAI_BASE_URL='https://your-proxy.com/v1'
 ```
+
+Settings can also go in a `.env` file at the repository root (git-ignored, loaded by `config.py`).
 
 ## Architecture
 
@@ -116,12 +118,26 @@ Memory persists across runs. Use `--reset` to start fresh.
 
 ## Configuration
 
-Environment variables:
-- `OPENAI_API_KEY` — Required
-- `OPENAI_BASE_URL` — API endpoint (default: OpenAI)
-- `OPENAI_MODEL` — Model to use (default: gpt-4o)
-- `USE_EMBEDDINGS` — Enable semantic novelty detection (default: true)
-- `EMBEDDING_MODEL` — Embedding model (default: text-embedding-3-small)
+Environment variables (or `.env`):
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `OPENAI_API_KEY` | — | Required (without it, calls go through the Codex CLI's login, if installed) |
+| `OPENAI_BASE_URL` | OpenAI | Any OpenAI-compatible endpoint |
+| `OPENAI_MODEL` | unset | One model for every role (e.g. `gpt-4o`, `DeepSeek-V4-Pro`). Unset = pick by level |
+| `OSC_LEVEL` | `medium` | `low` / `medium` / `high`, see [Levels](#levels) |
+| `OSC_MODEL_SOL` / `_TERRA` / `_LUNA` | `gpt-5.6-sol` / `-terra` / `-luna` | Models behind the three tiers (set them for your provider) |
+| `OSC_DG_MODEL`, `OSC_CC_MODEL`, `OSC_GROUNDING_MODEL` | unset | Per-role model override |
+| `OSC_DG_EFFORT`, `OSC_CC_EFFORT` | level default | `reasoning_effort` per side (reasoning models only) |
+| `OPENAI_REASONING_MODELS` | `gpt-5*,gpt-6*,o1*,o3*,o4*` | Globs sent `max_completion_tokens` up front |
+| `OPENAI_TOKEN_PARAM` | `auto` | Force `max_tokens` or `max_completion_tokens` |
+| `OPENAI_REASONING_HEADROOM` | `4000` | Extra tokens for hidden reasoning when an effort is sent |
+| `DG_PERTURB` | `true` | Prompt perturbation in the divergent generator |
+| `DG_OVERGENERATE` | `forced` | `forced` / `always` / `never`: generate 2x and keep the most distant |
+| `DG_OVERGENERATE_FACTOR` | `2` | Over-generation factor |
+| `GROUNDING_MAX_TOKENS` | `3000` | Grounding output budget |
+| `USE_EMBEDDINGS` | `true` | Semantic novelty, farthest-point selection and divergence metrics |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 
 Edit `config.py` for fine-tuning:
 - Temperature settings
@@ -171,6 +187,16 @@ Run as an MCP server for AI agent integration:
 ./mcp-serve
 ```
 
+The first start creates `.venv` and installs `requirements.txt`.
+
+### Claude Code
+
+```bash
+claude mcp add --scope user oscillating-cognition -- /path/to/oscillating-cognition/mcp-serve
+```
+
+Put the API settings in `/path/to/oscillating-cognition/.env` so the key stays out of your Claude configuration. Check with `/mcp` (6 tools), then call `get_open_questions` (no LLM call).
+
 ### Claude Desktop Configuration
 
 Add to `~/.claude/claude_desktop_config.json`:
@@ -192,10 +218,11 @@ Add to `~/.claude/claude_desktop_config.json`:
 
 | Tool | Description |
 |------|-------------|
-| `oscillate` | Run N cycles on a seed topic. Returns insights and open questions. |
+| `oscillate` | Run N cycles on a seed topic. Returns insights, open questions, models used, per-cycle divergence and critic accounting. Optional `level`, `overgenerate`, `ground`. |
 | `get_insights` | Retrieve crystallized models from memory. |
 | `get_open_questions` | Retrieve unresolved tensions and paradoxes. |
-| `continue_thinking` | Add more cycles without a new seed. |
+| `continue_thinking` | Add more cycles without a new seed. Optional `level`, `overgenerate`. |
+| `ground` | Turn insights and knots into actions, experiments and questions for the seed. Optional `level`. |
 | `reset_cognition` | Clear memory and start fresh. |
 
 ### Agent Usage Example
@@ -223,6 +250,56 @@ Returns:
   - questions: things to investigate
   - synthesis: summary connecting insights to seed
 ```
+
+## Divergence without temperature
+
+The oscillation relies on a hot generator and a cold critic. Recent reasoning models accept only the default temperature, so divergence no longer rests on temperature alone:
+
+1. **Temperature, where supported.** The generator's temperature is a *divergence level*. It is still sent to models that accept it (gpt-4o, DeepSeek, …). For models that refuse it, the client drops it after the first refusal and adds a prompt-level note instead.
+2. **Prompt perturbation.** Each generator call gets a random perturbation scaled by the divergence level: one oblique prompt and one analogy domain in normal cycles; two prompts, a domain, a persona and a "mutually incompatible" rule under forced divergence.
+3. **Over-generate, keep the farthest.** The generator asks for 2x artifacts and keeps the most mutually distant ones (embedding max-min). On by default under forced divergence, opt-in otherwise (`DG_OVERGENERATE=always` or `overgenerate: true`).
+4. **A cold critic.** The critic runs on the stronger tier with a reasoning effort (`medium` at `high` level, `low` at `medium` level).
+5. **Translation, not rejection.** The critic keeps the generator's wildness: every artifact is translated into the seed's domain ("metaphor → concrete statement"), or becomes a concrete open knot when it cannot be translated yet. Only duplicates and empty artifacts are dropped. Grounding restates insights in the seed's terms before proposing actions.
+
+Concreteness is enforced only at convergence; the generator stays free.
+
+## Levels
+
+| Level | Generator | Critic and grounding | Critic effort |
+|-------|-----------|----------------------|---------------|
+| `high` | Terra | Sol | medium |
+| `medium` (default) | Luna | Terra | low |
+| `low` | Luna | Luna | — |
+
+The critic decides what persists, so it gets the stronger tier; the generator's output is filtered anyway. Tiers map to `gpt-5.6-sol` / `-terra` / `-luna` by default; set `OSC_MODEL_SOL` / `_TERRA` / `_LUNA` for another provider.
+
+Model choice, most specific first: per-call `level` > `OSC_<ROLE>_MODEL` > `OPENAI_MODEL` > `OSC_LEVEL`.
+
+## Metrics and evaluation
+
+Each cycle reports:
+- `divergence_intra`: mean pairwise cosine distance of the cycle's artifacts (spread)
+- `divergence_cross`: novelty of the cycle's artifacts against the previous cycle
+- critic `accounting`: artifacts in, translated, turned into knots, dropped (with reasons), unaccounted, `drop_rate`
+
+Compare settings or checkouts on the same seeds:
+
+```bash
+.venv/bin/python -I eval/divergence_eval.py --repo . --label medium --level medium \
+    --seed "your question" --seed-id remote-work --cycles 2 --out /tmp/medium.json
+# same seeds against another checkout (e.g. a worktree of an older version)
+.venv/bin/python -I eval/divergence_eval.py --repo ../oc-old --env-file .env --label before \
+    --seed "your question" --seed-id remote-work --cycles 2
+```
+
+It reports divergence, drop rate, `anchor_lexical` (share of insights and knots naming a key term of the seed) and `anchor_judge` (share an LLM judge, `--judge-model`, rates as concrete in the seed's domain).
+
+## Known limits
+
+- **One global memory per install.** Every client of the same checkout shares `memory/`; `reset_cognition` wipes it without confirmation.
+- **Latency.** Tool calls block until done: about 15-35 s per cycle depending on models and level, plus grounding. Raise your client's MCP tool timeout for many cycles.
+- **Data leaves to your provider.** Seeds, artifacts and memory are sent to `OPENAI_BASE_URL`, and artifact texts to the embedding model.
+- **Codex fallback** (no `OPENAI_API_KEY`) needs a Codex CLI with the `app-server` command.
 
 ## Web UI
 
@@ -252,10 +329,10 @@ Design philosophy: Don't over-signal closure. Keep tensions visible.
 - [x] Robust API client with retries and error handling
 - [x] Embedding-based novelty scoring (detect repetition)
 - [x] Grounding phase (transform insights into actions)
-- [x] Test suite (63 tests)
+- [x] Test suite
+- [x] Reasoning-model support, levels, temperature-free divergence, metaphor translation (1.1.0)
 
 ### Future Ideas
-- [ ] Multi-model support (e.g., Claude for DG, GPT-4 for CC)
 - [ ] Session export (markdown/JSON)
 - [ ] Collaborative mode (multi-user)
 - [ ] Timeline visualization of cycles

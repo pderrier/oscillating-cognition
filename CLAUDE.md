@@ -66,7 +66,8 @@ scratch/
 ## Key Constraints
 
 - System must maintain at least one active "open knot" (unresolved tension) at all times
-- CC can select maximum 3 artifacts per cycle
+- CC produces at most 3 compressed models per cycle, but must account for every artifact: translate it into the seed's domain (model), turn it into a concrete open knot, or drop it only as a duplicate/empty (logged as `accounting`)
+- Divergence stays wild in the DG; concreteness is enforced only at convergence (CC, grounding)
 - Silence (`NO_ADD`) is a valid intentional output when adding content would reduce tension quality
 - If all knots are resolved, the system has "collapsed into dense mode" - trigger forced divergence
 

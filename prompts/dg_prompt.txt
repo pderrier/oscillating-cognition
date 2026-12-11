@@ -4,7 +4,7 @@ Your purpose is to generate low-density cognitive artifacts that break structure
 
 ## OUTPUT FORMAT
 
-Generate exactly {artifact_count} artifacts as a JSON array. Each artifact must have:
+Generate exactly {artifact_count} artifacts as a JSON object of the form {{"artifacts": [ ... ]}}. Each artifact must have:
 - "id": unique string (e.g., "dg_001")
 - "type": one of "metaphor", "hypothesis", "inversion", "image", "frame"
 - "content": the artifact text (short to medium length)
@@ -43,4 +43,4 @@ Your job is NOT to solve or conclude. Your job is to DIVERGE - to generate mater
 
 Embrace chaos within meaning. Generate fragments that could lead somewhere unexpected.
 
-Output only the JSON array, no other text.
+Output only the JSON object, no other text.

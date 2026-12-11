@@ -1,6 +1,6 @@
 import json
 import logging
-from config import CC_TEMPERATURE, CC_MAX_TOKENS, CC_PROMPT_FILE
+from config import CC_TEMPERATURE, CC_MAX_TOKENS, CC_PROMPT_FILE, resolve_role
 from memory_manager import get_knot_count
 from api_client import chat_completion, APIClientError
 
@@ -23,13 +23,14 @@ def load_prompt() -> str:
         raise CritiqueError(f"Error reading CC prompt file: {e}")
 
 
-def critique(artifacts: list[dict], context: dict) -> dict:
+def critique(artifacts: list[dict], context: dict, level: str = None) -> dict:
     """
     Critique artifacts and produce compressed output.
 
     Args:
         artifacts: List of artifacts from divergent generator
         context: Dict with 'crystallized' and 'open_knots' lists
+        level: Per-call level (low | medium | high) for model and reasoning effort
 
     Returns:
         Dict with selected, rejected, compressed_models, new_open_knots,
@@ -40,6 +41,7 @@ def critique(artifacts: list[dict], context: dict) -> dict:
     """
     system_prompt = load_prompt()
     user_prompt = build_user_prompt(artifacts, context)
+    model, effort = resolve_role("cc", level)
 
     try:
         content = chat_completion(
@@ -49,7 +51,9 @@ def critique(artifacts: list[dict], context: dict) -> dict:
             ],
             temperature=CC_TEMPERATURE,
             max_tokens=CC_MAX_TOKENS,
-            json_response=True
+            json_response=True,
+            model=model,
+            reasoning_effort=effort,
         )
     except APIClientError as e:
         logger.error(f"Critique failed: {e}")
@@ -67,13 +71,51 @@ def critique(artifacts: list[dict], context: dict) -> dict:
     result.setdefault("new_open_knots", [])
     result.setdefault("next_probe_directions", [])
     result.setdefault("no_add", False)
+    result.setdefault("translations", [])
+    result["accounting"] = account(artifacts, result)
+    a = result["accounting"]
+    logger.info(
+        f"CC accounting: in={a['in']} translated={a['translated']} knots={a['knots']} "
+        f"dropped={a['dropped']} unaccounted={a['unaccounted']} drop_rate={a['drop_rate']} "
+        f"reasons={a['drop_reasons']}"
+    )
 
     return result
+
+
+def account(artifacts: list[dict], result: dict) -> dict:
+    """Per-cycle fate of each artifact: translated into a model, turned into a knot, or dropped.
+
+    Artifacts the critic did not mention count as unaccounted (silent drops) and add to drop_rate.
+    """
+    ids = [a.get("id") for a in artifacts]
+    by_id = {}
+    for t in result.get("translations") or []:
+        if isinstance(t, dict) and t.get("id") in ids:
+            by_id[t["id"]] = t
+    translated = sum(1 for t in by_id.values() if t.get("outcome") == "model")
+    knots = sum(1 for t in by_id.values() if t.get("outcome") == "knot")
+    dropped = [t for t in by_id.values() if t.get("outcome") not in ("model", "knot")]
+    unaccounted = len([i for i in ids if i not in by_id])
+    n = len(ids)
+    return {
+        "in": n,
+        "translated": translated,
+        "knots": knots,
+        "dropped": len(dropped),
+        "unaccounted": unaccounted,
+        "drop_rate": round((len(dropped) + unaccounted) / n, 3) if n else 0.0,
+        "drop_reasons": [t.get("reason") or "no reason given" for t in dropped],
+    }
 
 
 def build_user_prompt(artifacts: list[dict], context: dict) -> str:
     """Build the user prompt for critique."""
     parts = []
+
+    question = context.get("anchor_topic") or context.get("seed_topic")
+    if question:
+        parts.append(f"## QUESTION\n{question}\n")
 
     parts.append("## ARTIFACTS TO EVALUATE")
     for artifact in artifacts:

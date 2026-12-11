@@ -5,7 +5,7 @@ from memory_manager import (
     build_context, initialize_memory, write_scratch, clear_scratch,
     append_crystallized, add_open_knots, load_open_knots
 )
-from divergent_generator import generate as dg_generate
+from divergent_generator import generate as dg_generate, get_last_divergence
 from convergent_critic import critique as cc_critique
 from tension_controller import TensionController
 
@@ -72,6 +72,8 @@ class Orchestrator:
             context["seed_topic"] = self.seed_topic
         if self.probe_directions:
             context["probe_directions"] = self.probe_directions
+        if self.seed_topic:
+            context["anchor_topic"] = self.seed_topic  # convergence stays tied to the question
 
         # Get current adjustments
         tc_state = self.tc.get_state()
@@ -104,6 +106,10 @@ class Orchestrator:
         no_add = critique_result.get("no_add", False)
 
         print(f"[CC] Selected: {len(selected)}, Rejected: {len(rejected)}")
+        acc = critique_result.get("accounting", {})
+        print(f"[CC] Artifacts in={acc.get('in')} translated={acc.get('translated')} "
+              f"knots={acc.get('knots')} dropped={acc.get('dropped')} "
+              f"unaccounted={acc.get('unaccounted')} drop_rate={acc.get('drop_rate')}")
         print(f"[CC] Compressed models: {len(compressed)}")
         print(f"[CC] New open knots: {len(new_knots)}")
 
@@ -131,7 +137,8 @@ class Orchestrator:
         metrics = self.tc.compute_metrics({
             "raw_artifacts": artifacts,
             "compressed_models": compressed,
-            "history": self.history_texts
+            "history": self.history_texts,
+            "divergence": get_last_divergence(),
         })
 
         adjustments = self.tc.get_adjustments(metrics)
@@ -140,6 +147,7 @@ class Orchestrator:
         print(f"  - Compression: {metrics['compression_delta']:.2f}")
         print(f"  - Novelty: {metrics['novelty_score']:.2f}")
         print(f"  - Knot count: {metrics['knot_count']}")
+        print(f"  - Divergence (intra / cross): {metrics['divergence_intra']} / {metrics['divergence_cross']}")
 
         for rec in adjustments.get("recommendations", []):
             print(f"[TC] {rec}")

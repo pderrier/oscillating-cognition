@@ -15,7 +15,7 @@ from memory_manager import (
     build_context, initialize_memory, load_crystallized, load_open_knots,
     append_crystallized, add_open_knots, get_knot_count
 )
-from divergent_generator import generate as dg_generate
+from divergent_generator import generate as dg_generate, get_last_divergence
 from convergent_critic import critique as cc_critique
 from tension_controller import TensionController
 from grounding import ground as do_ground, format_grounding_result
@@ -26,16 +26,21 @@ history_texts = []
 probe_directions = []
 current_seed = None  # Store seed for grounding
 
-app = Server("oscillating-cognition")
+from config import VERSION
+
+app = Server("oscillating-cognition", version=VERSION)
 
 
-def run_cycle(seed_topic: str = None, temperature: float = None) -> dict:
+def run_cycle(seed_topic: str = None, temperature: float = None,
+              level: str = None, overgenerate: bool = None) -> dict:
     """Run a single oscillation cycle."""
     global history_texts, probe_directions
 
     context = build_context()
     if seed_topic:
         context["seed_topic"] = seed_topic
+    if current_seed:
+        context["anchor_topic"] = current_seed  # convergence stays tied to the question
     if probe_directions:
         context["probe_directions"] = probe_directions
 
@@ -43,10 +48,11 @@ def run_cycle(seed_topic: str = None, temperature: float = None) -> dict:
         temperature = tc.current_dg_temp
 
     # Divergent Generation
-    artifacts = dg_generate(context, temperature=temperature)
+    artifacts = dg_generate(context, temperature=temperature, level=level, overgenerate=overgenerate)
+    divergence = get_last_divergence()
 
     # Convergent Critique
-    critique_result = cc_critique(artifacts, context)
+    critique_result = cc_critique(artifacts, context, level=level)
 
     selected = critique_result.get("selected", [])
     compressed = critique_result.get("compressed_models", [])
@@ -68,12 +74,16 @@ def run_cycle(seed_topic: str = None, temperature: float = None) -> dict:
     metrics = tc.compute_metrics({
         "raw_artifacts": artifacts,
         "compressed_models": compressed,
-        "history": history_texts
+        "history": history_texts,
+        "divergence": divergence,
     })
 
     tc.get_adjustments(metrics)
 
     return {
+        "temperature": temperature,
+        "divergence": divergence,
+        "critic": critique_result.get("accounting", {}),
         "artifacts_generated": len(artifacts),
         "artifacts_selected": len(selected),
         "new_models": compressed,
@@ -81,6 +91,11 @@ def run_cycle(seed_topic: str = None, temperature: float = None) -> dict:
         "silence": no_add,
         "metrics": metrics
     }
+
+
+def _models(level: str = None) -> dict:
+    from config import resolve_role
+    return {role: resolve_role(role, level)[0] for role in ("dg", "cc", "grounding")}
 
 
 @app.list_tools()
@@ -105,6 +120,15 @@ async def list_tools():
                         "type": "boolean",
                         "description": "Run grounding phase after oscillation to generate actionable proposals (default: false)",
                         "default": False
+                    },
+                    "level": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Model tier: high = critic on sol, generator on terra; medium = terra/luna; low = luna. Default: server config"
+                    },
+                    "overgenerate": {
+                        "type": "boolean",
+                        "description": "Generate 2x artifacts and keep the most distant (default: only on forced divergence)"
                     }
                 },
                 "required": ["seed"]
@@ -119,6 +143,11 @@ async def list_tools():
                     "seed": {
                         "type": "string",
                         "description": "The seed topic to ground insights to (uses last oscillation seed if not provided)"
+                    },
+                    "level": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Model tier: high = critic on sol, generator on terra; medium = terra/luna; low = luna. Default: server config"
                     }
                 }
             }
@@ -159,6 +188,15 @@ async def list_tools():
                         "type": "integer",
                         "description": "Number of additional cycles (default: 2)",
                         "default": 2
+                    },
+                    "level": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Model tier: high = critic on sol, generator on terra; medium = terra/luna; low = luna. Default: server config"
+                    },
+                    "overgenerate": {
+                        "type": "boolean",
+                        "description": "Generate 2x artifacts and keep the most distant (default: only on forced divergence)"
                     }
                 }
             }
@@ -182,6 +220,8 @@ async def call_tool(name: str, arguments: dict):
         seed = arguments.get("seed")
         cycles = arguments.get("cycles", 3)
         do_grounding = arguments.get("ground", False)
+        level = arguments.get("level")
+        overgenerate = arguments.get("overgenerate")
 
         # Store seed for potential grounding
         current_seed = seed
@@ -191,7 +231,8 @@ async def call_tool(name: str, arguments: dict):
         results = []
         for i in range(cycles):
             cycle_seed = seed if i == 0 else None
-            result = run_cycle(seed_topic=cycle_seed)
+            result = run_cycle(seed_topic=cycle_seed, temperature=tc.current_dg_temp,
+                               level=level, overgenerate=overgenerate)
             results.append(result)
 
             # Check for diminishing returns
@@ -209,7 +250,10 @@ async def call_tool(name: str, arguments: dict):
             "cycles_completed": len(results),
             "insights": all_models,
             "open_questions": all_knots,
-            "final_knot_count": get_knot_count()
+            "final_knot_count": get_knot_count(),
+            "models": _models(level),
+            "divergence": [r["divergence"] for r in results],
+            "critic": [r["critic"] for r in results],
         }
 
         # Optional grounding phase
@@ -221,7 +265,7 @@ async def call_tool(name: str, arguments: dict):
             crystallized = load_crystallized()
             knots = load_open_knots()
             try:
-                grounding_result = do_ground(seed, crystallized, knots)
+                grounding_result = do_ground(seed, crystallized, knots, level=level)
                 summary["grounding"] = grounding_result
             except Exception as e:
                 summary["grounding_error"] = str(e)
@@ -249,7 +293,7 @@ async def call_tool(name: str, arguments: dict):
                 text=json.dumps({"error": "No insights to ground. Run oscillate first."})
             )]
 
-        grounding_result = do_ground(seed, crystallized, knots)
+        grounding_result = do_ground(seed, crystallized, knots, level=arguments.get("level"))
 
         return [TextContent(
             type="text",
@@ -286,10 +330,12 @@ async def call_tool(name: str, arguments: dict):
 
     elif name == "continue_thinking":
         cycles = arguments.get("cycles", 2)
+        level = arguments.get("level")
+        overgenerate = arguments.get("overgenerate")
 
         results = []
         for _ in range(cycles):
-            result = run_cycle()
+            result = run_cycle(temperature=tc.current_dg_temp, level=level, overgenerate=overgenerate)
             results.append(result)
 
             if tc.detect_diminishing_returns():
@@ -306,7 +352,10 @@ async def call_tool(name: str, arguments: dict):
             "new_insights": all_models,
             "new_questions": all_knots,
             "total_insights": len(load_crystallized()),
-            "total_knots": get_knot_count()
+            "total_knots": get_knot_count(),
+            "models": _models(level),
+            "divergence": [r["divergence"] for r in results],
+            "critic": [r["critic"] for r in results],
         }
 
         return [TextContent(

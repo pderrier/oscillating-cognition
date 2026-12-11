@@ -7,7 +7,7 @@ actions, experiments, and questions in the context of the original seed.
 import json
 import logging
 from config import (
-    CC_TEMPERATURE, CC_MAX_TOKENS,
+    CC_TEMPERATURE, CC_MAX_TOKENS, GROUNDING_MAX_TOKENS,
     BASE_DIR
 )
 from api_client import chat_completion, APIClientError
@@ -31,6 +31,18 @@ class GroundingError(Exception):
     pass
 
 
+# Appended to every mode: insights and knots may still be metaphorical; translate them first.
+GROUNDING_ANCHOR = """
+
+## TRANSLATE FIRST
+
+Before proposing anything, restate each insight and open knot in the seed topic's own domain
+terms (what it means for the people, decisions and measures the seed is about). Build every
+proposal and rationale on those restatements and reference the seed directly. A rationale that
+only quotes a metaphor is invalid.
+"""
+
+
 def load_prompt(mode: str = "default") -> str:
     """Load the grounding system prompt for the given mode.
 
@@ -52,7 +64,7 @@ def load_prompt(mode: str = "default") -> str:
     prompt_file = GROUNDING_MODES[mode]
     try:
         with open(prompt_file, "r") as f:
-            return f.read()
+            return f.read() + GROUNDING_ANCHOR
     except FileNotFoundError:
         raise GroundingError(f"Grounding prompt file not found: {prompt_file}")
     except IOError as e:
@@ -64,7 +76,8 @@ def ground(
     crystallized: list[dict],
     open_knots: list[dict],
     temperature: float = None,
-    mode: str = "default"
+    mode: str = "default",
+    level: str = None,
 ) -> dict:
     """
     Ground abstract insights into actionable proposals.
@@ -76,6 +89,7 @@ def ground(
         temperature: Override temperature (default: same as CC)
         mode: Grounding mode — one of: default, policy, essay,
               strategy, hypotheses, provocations
+        level: Per-call level (low | medium | high) for model and reasoning effort
 
     Returns:
         Dict with grounding results (structure varies by mode)
@@ -91,6 +105,8 @@ def ground(
 
     system_prompt = load_prompt(mode)
     user_prompt = build_user_prompt(seed_topic, crystallized, open_knots)
+    from config import resolve_role
+    model, effort = resolve_role("grounding", level)
 
     try:
         content = chat_completion(
@@ -99,8 +115,10 @@ def ground(
                 {"role": "user", "content": user_prompt}
             ],
             temperature=temperature,
-            max_tokens=CC_MAX_TOKENS,
-            json_response=True
+            max_tokens=GROUNDING_MAX_TOKENS,
+            json_response=True,
+            model=model,
+            reasoning_effort=effort,
         )
     except APIClientError as e:
         logger.error(f"Grounding failed: {e}")
